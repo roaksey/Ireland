@@ -1,0 +1,522 @@
+import { useEffect, useMemo, useRef, useState } from "react";
+import { useParams, Link } from "react-router-dom";
+import GaugeDoughnut from "../components/charts/GaugeDoughnut";
+import BarRange from "../components/charts/BarRange";
+import BarHorizontal from "../components/charts/BarHorizontal";
+import RadarVulnerabilities from "../components/charts/RadarVulnerabilities";
+import LineTrend from "../components/charts/LineTrend";
+import { ENV } from "../env";
+
+/** ------------ Types (API) ------------ */
+type ContractStatusResp = {
+  externalId: string;
+  processing_status: string;
+  last_analysis?: string; // ObjectId (not used directly)
+  last_error?: string;
+  updatedAt?: string;
+  createdAt?: string;
+};
+
+type LatestAnalysisResp = {
+  contract_id: string;
+  analysis_id: string;
+  status: "queued" | "completed" | "failed";
+  execution_status: "queued" | "running" | "completed" | "failed";
+  phase?: "detection" | "decision" | "monitoring";
+  progress?: number;
+  updatedAt?: string;
+  // Raw LLM output (what we stored)
+  result?: { llm_json?: any };
+};
+
+/** ------------ Small helpers (UI-safe) ------------ */
+const statusToPct: Record<string, number> = {
+  created: 0,
+  upload_token_issued: 5,
+  upload_initiated: 8,
+  uploaded: 10,
+  ingest_started: 12,
+  text_extracted: 15,
+  queued_for_analysis: 20,
+  analysis_started: 25,
+  detection_running: 40,
+  decision_running: 85,
+  monitoring_enrolled: 95,
+  analysis_completed: 100,
+  analysis_failed: 100,
+};
+
+const TERMINAL = new Set(["analysis_completed", "analysis_failed"]);
+const RUNNING = new Set([
+  "ingest_started",
+  "text_extracted",
+  "queued_for_analysis",
+  "analysis_started",
+  "detection_running",
+  "decision_running",
+  "monitoring_enrolled",
+]);
+
+const cap = (s: any) =>
+  typeof s === "string" && s.length > 0 ? s[0].toUpperCase() + s.slice(1) : s;
+
+const toNum = (x: any, def = 0) => {
+  const n = Number(x);
+  return Number.isFinite(n) ? n : def;
+};
+
+const parsePercent = (x: any) => {
+  if (typeof x === "number") return x * (x <= 1 ? 100 : 1);
+  if (typeof x === "string") {
+    const m = x.match(/-?\d+(\.\d+)?/);
+    return m ? parseFloat(m[0]) : 0;
+  }
+  return 0;
+};
+
+const parseRangePercent = (s: any): [number, number] => {
+  if (typeof s !== "string") return [0, 0];
+  // supports "5–15%" "5-15%" "5 to 15%"
+  const m = s.match(/(-?\d+(?:\.\d+)?)\s*(?:–|-|to)\s*(-?\d+(?:\.\d+)?)/i);
+  if (!m) return [0, 0];
+  return [parseFloat(m[1]), parseFloat(m[2])];
+};
+
+const splitBullets = (s?: string): string[] => {
+  if (!s) return [];
+  // split on semicolons or numbered bullets
+  const parts = s
+    .split(/(?:\s*;+\s*|\s*\d+\)\s*)/g)
+    .map((x) => x.trim())
+    .filter(Boolean);
+  return parts;
+};
+
+/** ------------ UI-shape produced from llm_json ------------ */
+type UiData = {
+  CoreRiskSignals: {
+    RiskLevel: string;
+    ToxicityScore: number; // 0..1
+    ROIHaircutRange: string; // "5–15%"
+    ComparableFailureRate: string; // "18%"
+    Verdict: string;
+  };
+  Graph: {
+    pieLabels: string[];
+    pieValues: number[]; // 0..100
+    lineLabels: string[];
+    lineValues: number[];
+  };
+  Vulnerabilities: Array<{ label: string; value: number }>;
+  ClauseAtlas: Array<{
+    ClauseName: string;
+    PlainMeaning: string;
+    WhyItMatters: string;
+    ROIImpact: string;
+    CollapsePrecedent: string;
+    FixPrecedent: string;
+  }>;
+  Timeline: {
+    monthsToFirstCrisis?: number;
+    yearsToStrategicConstraint?: number;
+    warrantyCoverage?: string;
+    timeClauseConcerns?: string;
+  };
+  TaxPortfolio: {
+    riskOfChange?: number | string;
+    exposureType?: string[];
+    precedent?: string;
+    highCriticalPct?: string | number;
+    frequentToxicClauses?: string[];
+    sectorExposure?: string;
+  };
+  Concerns: {
+    conflicts?: string;
+    redundancies?: string;
+    capitalStrain?: string;
+    liquidityTriggers?: string;
+  };
+  Recommendations: {
+    Immediate: string[];
+    Levers: string[];
+    Board: string[];
+  };
+};
+
+function mapLlmToUi(llm: any | undefined): UiData | null {
+  if (!llm || typeof llm !== "object") return null;
+
+  const core = llm.core_risk_signals || {};
+  const gf = llm.graph_friendly || {};
+  const vuln = llm.vulnerabilities || {};
+  const atlas: UiData["ClauseAtlas"] = Array.isArray(llm.clause_atlas)
+    ? llm.clause_atlas.map((c: any) => ({
+        ClauseName: c.clause_name ?? "Clause",
+        PlainMeaning: c.plain_meaning ?? "",
+        WhyItMatters: c.why_it_matters ?? "",
+        ROIImpact: c.roi_impact_percent ?? "",
+        CollapsePrecedent: c.collapse_precedent ?? "",
+        FixPrecedent: c.fix_precedent ?? "",
+      }))
+    : [];
+
+  // Graphs: build labels/values from pie_chart + line_chart
+  const pieLabels: string[] = Array.isArray(gf?.pie_chart?.labels) ? gf.pie_chart.labels : [];
+  const pieValues: number[] = Array.isArray(gf?.pie_chart?.datasets?.[0]?.data)
+    ? gf.pie_chart.datasets[0].data.map((v: any) => toNum(v))
+    : [];
+
+  const lineLabels: string[] = Array.isArray(gf?.line_chart?.labels) ? gf.line_chart.labels : [];
+  const lineValues: number[] = Array.isArray(gf?.line_chart?.datasets?.[0]?.data)
+    ? gf.line_chart.datasets[0].data.map((v: any) => toNum(v))
+    : [];
+
+  // Vulnerabilities: booleans -> radar-ish 0..10 scale
+  const vulArr: UiData["Vulnerabilities"] = Object.keys(vuln).map((k) => ({
+    label: k.replace(/_/g, " "),
+    value: vuln[k] ? 8 : 2,
+  }));
+
+  const tax = llm.tax_exposure || {};
+  const port = llm.portfolio_context || {};
+  const conc = llm.concerns_redundancies || {};
+  const rec = llm.recommendations || {};
+
+  return {
+    CoreRiskSignals: {
+      RiskLevel: cap(core.risk_level) ?? "—",
+      ToxicityScore: toNum(core.toxicity_score_tcd, 0), // 0..1
+      ROIHaircutRange: core.roi_haircut_range_percent ?? "—",
+      ComparableFailureRate:
+        (core.comparable_failure_rate_percent != null
+          ? `${toNum(core.comparable_failure_rate_percent)}%`
+          : "—"),
+      Verdict: core.verdict ?? "—",
+    },
+    Graph: {
+      pieLabels,
+      pieValues,
+      lineLabels,
+      lineValues,
+    },
+    Vulnerabilities: vulArr,
+    ClauseAtlas: atlas,
+    Timeline: {
+      monthsToFirstCrisis: toNum(llm?.timeline_metrics?.months_to_first_crisis),
+      yearsToStrategicConstraint: toNum(llm?.timeline_metrics?.years_to_strategic_constraint),
+      warrantyCoverage: llm?.timeline_metrics?.warranty_or_coverage_period,
+      timeClauseConcerns: llm?.timeline_metrics?.time_clause_concerns,
+    },
+    TaxPortfolio: {
+      riskOfChange: toNum(tax?.risk_of_legislative_change_percent) || tax?.risk_of_change,
+      exposureType:
+        Array.isArray(tax?.exposure_type) ? tax.exposure_type : String(tax?.exposure_type || "").split(/[;,]/).map((s: string) => s.trim()).filter(Boolean),
+      precedent: tax?.precedent,
+      highCriticalPct: toNum(port?.pct_contracts_high_or_critical) || port?.high_critical_risk_percentage,
+      frequentToxicClauses:
+        Array.isArray(port?.most_frequent_toxic_clauses)
+          ? port.most_frequent_toxic_clauses
+          : String(port?.most_frequent_toxic_clauses || "").split(/[;,]/).map((s: string) => s.trim()).filter(Boolean),
+      sectorExposure: port?.sector_exposure_breakdown || port?.sector_exposure,
+    },
+    Concerns: {
+      conflicts: conc?.conflicts,
+      redundancies: conc?.redundancies,
+      capitalStrain: conc?.capital_strain,
+      liquidityTriggers: conc?.liquidity_triggers,
+    },
+    Recommendations: {
+      Immediate: Array.isArray(rec?.immediate_actions)
+        ? rec.immediate_actions
+        : splitBullets(rec?.immediate_actions),
+      Levers: Array.isArray(rec?.negotiation_levers)
+        ? rec.negotiation_levers
+        : splitBullets(rec?.negotiation_levers),
+      Board: Array.isArray(rec?.board_decision_points)
+        ? rec.board_decision_points
+        : splitBullets(rec?.board_decision_points),
+    },
+  };
+}
+
+/** ------------ Page ------------ */
+export default function ContractPage() {
+  const { id = "unknown" } = useParams();
+  const [status, setStatus] = useState<ContractStatusResp | null>(null);
+  const [latest, setLatest] = useState<LatestAnalysisResp | null>(null);
+  const [ui, setUi] = useState<UiData | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [err, setErr] = useState<string | null>(null);
+
+  const pollRef = useRef<number | null>(null);
+
+  function authHeader() {
+    const token = localStorage.getItem("token") || "";
+    return { Authorization: `Bearer ${token}` };
+  }
+
+  async function fetchStatus() {
+    const r = await fetch(`${ENV.API_BASE}/api/v2/contracts/${encodeURIComponent(id)}/status`, {
+      headers: authHeader(),
+      credentials: "include",
+    });
+    if (!r.ok) throw new Error(`status ${r.status}`);
+    return (await r.json()) as ContractStatusResp;
+  }
+
+  async function fetchLatest() {
+    // New helper endpoint (see backend patch below)
+    const r = await fetch(
+      `${ENV.API_BASE}/api/v2/contracts/${encodeURIComponent(id)}/analysis/latest`,
+      { headers: authHeader(), credentials: "include" }
+    );
+    if (!r.ok) throw new Error(`latest ${r.status}`);
+    return (await r.json()) as LatestAnalysisResp;
+  }
+
+  async function loadOnce() {
+    setLoading(true);
+    setErr(null);
+    try {
+      const [s, l] = await Promise.allSettled([fetchStatus(), fetchLatest()]);
+      if (s.status === "fulfilled") setStatus(s.value);
+      if (l.status === "fulfilled") {
+        setLatest(l.value);
+        setUi(mapLlmToUi(l.value?.result?.llm_json));
+      }
+    } catch (e: any) {
+      setErr(e?.message || String(e));
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  // initial + when id changes
+  useEffect(() => {
+    loadOnce();
+    return () => {
+      if (pollRef.current) window.clearInterval(pollRef.current);
+      pollRef.current = null;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [id]);
+
+  // poll while not terminal
+  useEffect(() => {
+    const s = status?.processing_status;
+    const running = s && RUNNING.has(s);
+    const notTerminal = s && !TERMINAL.has(s);
+
+    if (running || notTerminal) {
+      if (pollRef.current) return;
+      pollRef.current = window.setInterval(loadOnce, 1500) as unknown as number;
+    } else {
+      if (pollRef.current) {
+        window.clearInterval(pollRef.current);
+        pollRef.current = null;
+      }
+    }
+  }, [status?.processing_status]); // eslint-disable-line
+
+  // Derived graph inputs from UI
+  const toxicityPct = useMemo(
+    () => Math.round((ui?.CoreRiskSignals.ToxicityScore ?? 0) * 100),
+    [ui]
+  );
+  const [roiLow, roiHigh] = useMemo(
+    () => parseRangePercent(ui?.CoreRiskSignals.ROIHaircutRange ?? ""),
+    [ui]
+  );
+
+  return (
+    <div className="app">
+      {/* LEFT SIDEBAR */}
+      <aside className="sidebar">
+        <div className="brand" style={{ marginBottom: 10 }}>
+          <span className="dot" />
+          <span>SAI-CRS</span>
+        </div>
+
+        <div className="side-card" style={{ marginBottom: 12 }}>
+          <div className="small">Contract</div>
+          <div style={{ fontWeight: 800, marginTop: 4, lineHeight: 1.3 }}>
+            {/* If you store contract name, you can fetch a /contracts/:id detail. */}
+            Latest Analysis
+          </div>
+          <div className="small" style={{ marginTop: 8 }}>ID: {id}</div>
+          <div className="small">
+            Status:&nbsp;
+            <strong>{status?.processing_status?.replace?.(/_/g, " ") || "unknown"}</strong>
+            {typeof statusToPct[status?.processing_status || ""] === "number" && (
+              <span className="muted"> &nbsp;({statusToPct[status?.processing_status || ""]}%)</span>
+            )}
+          </div>
+          {latest?.progress != null && (
+            <div className="small">
+              Progress:&nbsp;<strong>{latest.progress}%</strong>
+            </div>
+          )}
+          {status?.last_error && (
+            <div className="small" style={{ color: "var(--danger)" }}>
+              Error: {status.last_error}
+            </div>
+          )}
+        </div>
+
+        {/* Section nav */}
+        <nav className="nav">
+          <a href="#overview">📡 Overview</a>
+          <a href="#riskmix">📊 Risk Mix & Trend</a>
+          <a href="#fundamentals">🧩 Fundamentals</a>
+          <a href="#atlas">🗺️ Clause Atlas</a>
+          <a href="#decisions">✅ Decisions</a>
+        </nav>
+
+        <div style={{ marginTop: 16, display: "grid", gap: 8 }}>
+          <Link to="/dashboard" className="btn ghost-alt">← Back to dashboard</Link>
+        </div>
+      </aside>
+
+      {/* RIGHT CONTENT */}
+      <div className="content">
+        <div className="whitebg full-bleed">
+          <main className="container section">
+            {/* Header */}
+            <div className="toolbar" style={{ justifyContent: "space-between", display: "flex", alignItems: "center", gap: 12 }}>
+              <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+                <h2 style={{ margin: 0 }}>📑 Contract Analysis</h2>
+              </div>
+              <div className="muted small">Contract ID: {id}</div>
+            </div>
+
+            {err && (
+              <div className="card" style={{ color: "var(--danger)", marginTop: 12 }}>
+                Failed to load: {err}
+              </div>
+            )}
+
+            {loading && (
+              <div className="card" style={{ marginTop: 12 }}>
+                Loading latest analysis…
+              </div>
+            )}
+
+            {/* If no UI yet, show a friendly message */}
+            {!ui && !loading && (
+              <div className="card" style={{ marginTop: 12 }}>
+                {status?.processing_status === "analysis_failed"
+                  ? "Analysis failed. Please re-run from the dashboard."
+                  : "No completed analysis yet. This page will auto-refresh when the analysis finishes."}
+              </div>
+            )}
+
+            {ui && (
+              <>
+                {/* 1) OVERVIEW */}
+                <section id="overview" className="grid grid-2" style={{ marginTop: 12 }}>
+                  <div className="card">
+                    <div className="title">📡 Core risk signals</div>
+                    <ul className="small muted">
+                      <li><strong>Risk Level:</strong> {ui.CoreRiskSignals.RiskLevel}</li>
+                      <li><strong>Comparable Failure Rate:</strong> {ui.CoreRiskSignals.ComparableFailureRate}</li>
+                      <li><strong>ROI haircut:</strong> {ui.CoreRiskSignals.ROIHaircutRange}</li>
+                      <li><strong>Verdict:</strong> {ui.CoreRiskSignals.Verdict}</li>
+                    </ul>
+                  </div>
+                  <GaugeDoughnut valuePct={toxicityPct} label="☣️ Toxicity score" />
+                  <BarRange low={roiLow} high={roiHigh} title="💸 ROI haircut range" />
+
+                  {/* 2) RISK MIX & VULNERABILITIES */}
+                  <BarHorizontal labels={ui.Graph.pieLabels} values={ui.Graph.pieValues} title="📊 Clause share (risk mix)" />
+                  <LineTrend labels={ui.Graph.lineLabels} values={ui.Graph.lineValues} subtitle="Cumulative Risk Visibility" />
+                  <RadarVulnerabilities items={ui.Vulnerabilities} />
+                </section>
+
+                {/* 3) FUNDAMENTALS */}
+                <section id="fundamentals" className="grid grid-2" style={{ marginTop: 16 }}>
+                  <div className="card">
+                    <div className="title">⏱️ Timeline metrics</div>
+                    <ul className="small muted">
+                      <li>Months to first crisis: {ui.Timeline.monthsToFirstCrisis ?? "—"}</li>
+                      <li>Years to strategic constraint: {ui.Timeline.yearsToStrategicConstraint ?? "—"}</li>
+                      <li>Warranty/coverage: {ui.Timeline.warrantyCoverage ?? "—"}</li>
+                      <li>Time clause concerns: {ui.Timeline.timeClauseConcerns ?? "—"}</li>
+                    </ul>
+                  </div>
+                  <div className="card">
+                    <div className="title">🧾 Tax & portfolio</div>
+                    <ul className="small muted">
+                      <li>Risk of change: {ui.TaxPortfolio.riskOfChange ?? "—"}%</li>
+                      <li>Exposure type: {ui.TaxPortfolio.exposureType?.join(", ") || "—"}</li>
+                      <li>Precedent: {ui.TaxPortfolio.precedent || "—"}</li>
+                      <li>High/Critical risk %: {ui.TaxPortfolio.highCriticalPct ?? "—"}%</li>
+                      <li>Frequent toxic clauses: {ui.TaxPortfolio.frequentToxicClauses?.join(", ") || "—"}</li>
+                      <li>Sector exposure: {ui.TaxPortfolio.sectorExposure || "—"}</li>
+                    </ul>
+                  </div>
+                  <div className="card">
+                    <div className="title">🛑 Concerns & redundancies</div>
+                    <ul className="small muted">
+                      <li>Conflicts: {ui.Concerns.conflicts || "—"}</li>
+                      <li>Redundancies: {ui.Concerns.redundancies || "—"}</li>
+                      <li>Capital strain: {ui.Concerns.capitalStrain || "—"}</li>
+                      <li>Liquidity triggers: {ui.Concerns.liquidityTriggers || "—"}</li>
+                    </ul>
+                  </div>
+                </section>
+
+                {/* 4) CLAUSE ATLAS */}
+                <section id="atlas" className="section" style={{ marginTop: 8 }}>
+                  <h3 className="text-h3" style={{ marginBottom: 10 }}>🗺️ Clause Atlas</h3>
+                  <div className="grid grid-2">
+                    {ui.ClauseAtlas.map((c) => (
+                      <div className="card" key={c.ClauseName + c.PlainMeaning.slice(0, 12)}>
+                        <div className="title">📄 {c.ClauseName}</div>
+                        <p className="small"><strong>Plain meaning:</strong> <span className="muted">{c.PlainMeaning}</span></p>
+                        <p className="small"><strong>Why it matters:</strong> <span className="muted">{c.WhyItMatters}</span></p>
+                        <p className="small"><strong>ROI impact:</strong> <span className="muted">{c.ROIImpact}</span></p>
+                        <p className="small"><strong>Collapse precedent:</strong> <span className="muted">{c.CollapsePrecedent}</span></p>
+                        <p className="small"><strong>Fix precedent:</strong> <span className="muted">{c.FixPrecedent}</span></p>
+                      </div>
+                    ))}
+                  </div>
+                </section>
+
+                {/* 5) DECISIONS */}
+                <section id="decisions" className="section" style={{ marginTop: 8 }}>
+                  <h3 className="text-h3" style={{ marginBottom: 10 }}>✅ Recommendations</h3>
+                  <div className="grid grid-2">
+                    <div className="card">
+                      <div className="title">🚀 Immediate actions</div>
+                      <ul className="small muted">
+                        {ui.Recommendations.Immediate.length
+                          ? ui.Recommendations.Immediate.map((x, i) => <li key={i}>{x}</li>)
+                          : <li>—</li>}
+                      </ul>
+                    </div>
+                    <div className="card">
+                      <div className="title">🤝 Negotiation levers</div>
+                      <ul className="small muted">
+                        {ui.Recommendations.Levers.length
+                          ? ui.Recommendations.Levers.map((x, i) => <li key={i}>{x}</li>)
+                          : <li>—</li>}
+                      </ul>
+                    </div>
+                    <div className="card">
+                      <div className="title">🧑‍💼 Board decision points</div>
+                      <ul className="small muted">
+                        {ui.Recommendations.Board.length
+                          ? ui.Recommendations.Board.map((x, i) => <li key={i}>{x}</li>)
+                          : <li>—</li>}
+                      </ul>
+                    </div>
+                  </div>
+                </section>
+              </>
+            )}
+          </main>
+        </div>
+      </div>
+    </div>
+  );
+}

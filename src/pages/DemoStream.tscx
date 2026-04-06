@@ -1,0 +1,265 @@
+import React, { useEffect, useRef, useState } from "react";
+import { ENV } from "../env";
+import { authHeaders, logOutToken } from "../utils/func.inc";
+import { Link } from "react-router-dom";
+
+const LOG = (...args: any[]) => console.log("[DemoStream]", ...args);
+
+type SseHandler = (evt: { event: string; data: string }) => void;
+
+function createSseParser(onEvent: SseHandler) {
+  let buffer = "";
+  return (chunk: string) => {
+    buffer += chunk.replace(/\r\n/g, "\n");
+    let sep: number;
+    while ((sep = buffer.indexOf("\n\n")) !== -1) {
+      const rawFrame = buffer.slice(0, sep);
+      buffer = buffer.slice(sep + 2);
+
+      const frame = rawFrame.trimEnd();
+      if (!frame) continue;
+
+      const nonComment = frame
+        .split("\n")
+        .filter((l) => !l.startsWith(":"))
+        .join("\n");
+      if (!nonComment.trim()) continue;
+
+      let event = "message";
+      const dataLines: string[] = [];
+
+      for (const line of nonComment.split("\n")) {
+        if (line.startsWith("event:")) {
+          event = line.slice(6).trim();
+        } else if (line.startsWith("data:")) {
+          dataLines.push(line.slice(5).replace(/^\s/, ""));
+        } else if (/^[a-z]+:/.test(line)) {
+          // id:, retry:, etc. → ignore
+        } else {
+          // Some servers stream plain text lines without "data:"
+          dataLines.push(line);
+        }
+      }
+
+      const dataJoined = dataLines.join("\n").trim();
+
+      // OpenAI-style chunks
+      if (event === "message" && dataJoined.startsWith("{")) {
+        try {
+          const j = JSON.parse(dataJoined);
+          onEvent({ event: "openai", data: JSON.stringify(j) });
+          continue;
+        } catch {
+          /* fall through */
+        }
+      }
+      if (dataJoined === "[DONE]") {
+        onEvent({ event: "done", data: "" });
+        continue;
+      }
+
+      onEvent({ event, data: dataJoined });
+    }
+  };
+}
+
+export default function DemoStream() {
+  const [connected, setConnected] = useState<"idle" | "connecting" | "open" | "closed">("idle");
+  const [streamText, setStreamText] = useState<string>("");
+  const [progress, setProgress] = useState<number | null>(null);
+  const [procStatus, setProcStatus] = useState<string | null>(null);
+  const [machineJson, setMachineJson] = useState<any>(null);
+  const [errMsg, setErrMsg] = useState<string | null>(null);
+
+  const abortRef = useRef<AbortController | null>(null);
+  const startedRef = useRef(false);
+
+  useEffect(() => {
+    if (startedRef.current) return;
+    startedRef.current = true;
+
+    // startViaFetch();
+    return () => {
+      abortRef.current?.abort();
+      abortRef.current = null;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  async function startViaFetch() {
+    setStreamText("");
+    setProgress(null);
+    setProcStatus(null);
+    setMachineJson(null);
+    setErrMsg(null);
+    setConnected("connecting");
+
+    const base = authHeaders?.() || {};
+    const headers: Record<string, string> = {
+      Accept: "text/event-stream",
+      ...(base.Authorization ? { Authorization: base.Authorization } : {}),
+    };
+    const url = `${ENV.API_BASE}/api/v2/analyze/contract/demo-stream`;
+    LOG("fetch stream →", url);
+
+    const ctrl = new AbortController();
+    abortRef.current = ctrl;
+
+    let resp: Response;
+    try {
+      resp = await fetch(url, {
+        method: "POST",
+        headers,
+        credentials: "include",
+        signal: ctrl.signal,
+      });
+    } catch (err: any) {
+      LOG("❌ network error on fetch():", err?.message || String(err));
+      setErrMsg(err?.message || "Network error");
+      setConnected("closed");
+      abortRef.current = null;
+      return;
+    }
+
+    if (!resp.ok || !resp.body) {
+      LOG("HTTP error", resp.status, resp.statusText);
+      setErrMsg(`HTTP ${resp.status} ${resp.statusText}`);
+      setConnected("closed");
+      logOutToken();
+      abortRef.current = null;
+      return;
+    }
+
+    setConnected("open");
+
+    const reader = resp.body.getReader();
+    const decoder = new TextDecoder("utf-8");
+
+    const handleEvent: SseHandler = ({ event, data }) => {
+      switch (event) {
+        case "delta":
+          setStreamText((prev) => prev + data);
+          break;
+        case "message":
+          if (data) setStreamText((prev) => prev + data);
+          break;
+        case "openai":
+          try {
+            const j = JSON.parse(data);
+            const piece = j?.choices?.[0]?.delta?.content ?? "";
+            if (piece) setStreamText((prev) => prev + piece);
+          } catch {}
+          break;
+        case "status":
+          try {
+            const j = JSON.parse(data);
+            if (typeof j?.progress === "number") setProgress(j.progress);
+            if (typeof j?.processing_status === "string") setProcStatus(j.processing_status);
+          } catch {}
+          break;
+        case "json":
+          try {
+            setMachineJson(JSON.parse(data));
+          } catch {
+            setMachineJson(data);
+          }
+          break;
+        case "error":
+          try {
+            const j = JSON.parse(data);
+            setErrMsg(j?.message || j?.code || "Stream error");
+          } catch {
+            setErrMsg(data || "Stream error");
+          }
+          break;
+        case "done":
+          setConnected("closed");
+          break;
+        default:
+          if (data) setStreamText((prev) => prev + data);
+      }
+    };
+
+    const feed = createSseParser(handleEvent);
+
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        const chunk = decoder.decode(value, { stream: true });
+        feed(chunk);
+      }
+    } catch (e: any) {
+      const msg = e?.message || String(e);
+      LOG("❌ reader.read() error:", msg);
+      if (abortRef.current) {
+        setErrMsg(null); // we aborted intentionally
+      } else {
+        setErrMsg(msg);
+      }
+    } finally {
+       setConnected("closed");
+       abortRef.current = null;
+     }
+  }
+
+  useEffect(() => {
+    startViaFetch();
+    return () => { abortRef.current?.abort(); abortRef.current = null; };
+  }, []);
+
+
+  function stop() {
+    LOG("stop() — aborting stream");
+    abortRef.current?.abort();
+    abortRef.current = null;
+    setConnected("closed");
+  }
+
+  const fmtDate = (s?: string) => {
+    if (!s) return "—";
+    const d = new Date(s);
+    return isNaN(d.getTime()) ? s : d.toLocaleString();
+  };
+
+  useEffect(() => {
+    console.log("Connected Status:", connected);
+  }, [connected]);
+
+  useEffect(() => {
+    console.log("streamText", streamText);
+  },[streamText]);
+
+  const busy = connected === "connecting" || connected === "open";
+
+  return (
+    <div className="app">
+      {/* LEFT SIDEBAR */}
+      <aside className="sidebar">
+        <div className="brand" style={{ marginBottom: 10 }}>
+          <span className="dot" />
+          <span>SAI-CRS</span>
+        </div>
+
+        <div className="side-card" style={{ marginBottom: 12 }}>
+          <div className="small">Contract</div>
+          <div style={{ fontWeight: 800, marginTop: 4, lineHeight: 1.3 }}>Latest Analysis</div>
+          {/* <div className="small" style={{ marginTop: 8 }}>ID: {id}</div>
+          <div className="small">Status:&nbsp;<strong>{status?.processing_status?.replace?.(/_/g, " ") || "unknown"}</strong>{statusPct != null && <span className="muted-alt"> &nbsp;({statusPct}%)</span>}</div>
+          <div className="small muted">Updated: {fmtDate(latest?.updatedAt || status?.updatedAt)}</div> */}
+        </div>
+
+        <div style={{ marginTop: 16, display: "grid", gap: 8 }}>
+          <Link to="/dashboard" className="btn ghost">← Back to dashboard</Link>
+        </div>
+      </aside>
+      <div className="content">
+        <div className="whitebg full-bleed">
+          <main className="container section">
+            {`${connected.toLocaleUpperCase()}: ${streamText}`}
+          </main>
+        </div>
+      </div>
+    </div>
+  );
+}

@@ -1,0 +1,899 @@
+import { useEffect, useMemo, useRef, useState } from "react";
+import PortfolioIRRLine from "../components/charts/PortfolioIRRLine";
+import RiskBreakdownBar from "../components/charts/RiskBreakdownBar";
+import RecoveryDoughnut from "../components/charts/RecoveryDoughnut";
+import CreateContractCard from "./CreateContractCard";
+import { ENV } from "../env";
+import CreateUserPanel from "./CreateUserPanel";
+
+type ExecStatus = "idle" | "queued" | "running" | "completed" | "failed";
+type RunInfo = { status: ExecStatus; progress: number };
+
+// --- Map backend processing_status -> progress % ---
+const statusToPct: Record<string, number> = {
+  created: 0,
+  upload_token_issued: 5,
+  upload_initiated: 8,
+  uploaded: 10,
+  ingest_started: 12,
+  text_extracted: 15,
+  queued_for_analysis: 20,
+  analysis_started: 25,
+  sourcing_contract_data: 28,
+  creating_contract_data: 32,
+  reading_contract_data: 36,
+  uploading_contract: 38,
+  analyzing_contract_now: 45,
+  llm_analysing_contract: 70,
+  detection_running: 40,
+  decision_running: 85,
+  monitoring_enrolled: 95,
+  analysis_completed: 100,
+  analysis_failed: 100,
+  error_llm_analysing_contract: 100,
+};
+
+const STATUS_KEYS = new Set(Object.keys(statusToPct));
+const RUNNING_STATUSES = new Set([
+  "ingest_started",
+  "text_extracted",
+  "queued_for_analysis",
+  "analysis_started",
+  "detection_running",
+  "decision_running",
+  "monitoring_enrolled",
+  "sourcing_contract_data",
+  "creating_contract_data",
+  "reading_contract_data",
+  "uploading_contract",
+  "analyzing_contract_now",
+  "llm_analysing_contract",
+]);
+const TERMINAL_STATUSES = new Set(["analysis_completed", "analysis_failed"]);
+const isKnownStatus = (s?: string): s is keyof typeof statusToPct =>
+  typeof s === "string" && STATUS_KEYS.has(s);
+const isRunningStatus = (s?: string) => !!s && RUNNING_STATUSES.has(s);
+const isTerminalStatus = (s?: string) => !!s && TERMINAL_STATUSES.has(s);
+const formatStatus = (s?: string): string => {
+  if (typeof s !== "string") return "—";
+
+  // For LLM-related statuses → uppercase each word, not the raw string
+  if (s.toLowerCase().includes("llm")) {
+    return s
+      .replace(/_/g, " ")
+      .split(" ")
+      .map((word) => { if (word.toLowerCase() === "llm") return "AI"; return word.charAt(0).toUpperCase() + word.slice(1).toLowerCase();})
+      .join(" ");
+  }
+
+  // For all other statuses → Title Case
+  return s
+    .replace(/_/g, " ")
+    .split(" ")
+    .map((word) => word.charAt(0).toUpperCase() + word.slice(1).toLowerCase())
+    .join(" ");
+}
+
+// Normalize any object/shape into a status string if present
+function normalizeStatusValue(x: any): string | undefined {
+  if (!x) return undefined;
+  if (typeof x === "string") return x;
+  return (
+    x.status ??
+    x.processing_status ??
+    x.processingStatus ??
+    x?.contract?.processing_status ??
+    x?.contract?.status
+  );
+}
+
+type ApiContract = {
+  id: string;
+  name: string;
+  status?: string; // processing_status normalized into here
+  updatedAt?: string;
+  createdAt?: string;
+};
+type ApiListResponse = {
+  page: number;
+  page_size: number;
+  total: number;
+  items: ApiContract[];
+};
+
+type UserRow = {
+  _id: string;
+  email: string;
+  role: "ADMIN" | "USER" | "ANALYST" | string;
+  createdAt?: string;
+};
+
+export default function Dashboard() {
+  const irrSeries = useMemo(
+    () => [
+      { x: "Jan", y: 14.2 },
+      { x: "Mar", y: 15.9 },
+      { x: "May", y: 17.6 },
+      { x: "Jul", y: 18.1 },
+      { x: "Sep", y: 18.9 },
+    ],
+    []
+  );
+
+  const [contracts, setContracts] = useState<ApiContract[]>([]);
+  const [users, setUsers] = useState<UserRow[]>([]);
+  const [loadingUsers, setLoadingUsers] = useState(false);
+  const [total, setTotal] = useState(0);
+  const [loading, setLoading] = useState(false);
+  // const [error, setError] = useState<string | null>(null);
+  const [q, setQ] = useState("");
+
+  const [runs, setRuns] = useState<Record<string, RunInfo>>({});
+  const softTimers = useRef<Record<string, number | undefined>>({});
+  const statusPollers = useRef<Record<string, number | undefined>>({});
+
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(5);
+  const totalPages = Math.max(1, Math.ceil(total / pageSize));
+  const goto = (p: number) => setPage(Math.min(Math.max(1, p), totalPages));
+  const role: string | null = localStorage.getItem("role");
+
+  const [showCreate, setShowCreate] = useState(false);
+  const handleCloseCreate = () => {
+    setShowCreate(false);
+    getContracts();
+  };
+
+  const filtered = useMemo(() => {
+    const needle = q.trim().toLowerCase();
+    if (!needle) return users;
+    return users.filter(
+      (u) =>
+        u.email.toLowerCase().includes(needle) ||
+        u._id.toLowerCase().includes(needle) ||
+        (u.role || "").toLowerCase().includes(needle)
+    );
+  }, [q, users]);
+
+  function getToken(): string | undefined {
+  // prefer sessionStorage, fallback to localStorage
+  const raw =
+    (typeof sessionStorage !== "undefined" && sessionStorage.getItem("token")) ??
+    (typeof localStorage !== "undefined" && localStorage.getItem("token")) ??
+    undefined;
+
+  if (!raw) return undefined;
+
+  // strip any accidental "Bearer " prefix and extra whitespace
+  const cleaned = raw.replace(/^Bearer\s+/i, "").trim();
+  return cleaned.length ? cleaned : undefined;
+}
+
+function formatDateTime(s?: string) {
+  try {
+    return s ? new Date(s).toLocaleString() : "—";
+  } catch {
+    return "—";
+  }
+};
+
+function authHeaders(): Record<string, string> {
+  const token = getToken();
+  const headers: Record<string, string> = { "Content-Type": "application/json" };
+  if (token) headers.Authorization = `Bearer ${token}`;
+  return headers;
+}
+  // const getAuthHeader = () => {
+  //   const token = localStorage.getItem("token") || "";
+  //   return { Authorization: `Bearer ${token}` };
+  // };
+
+  const getContracts = (signal?: AbortSignal) => {
+    const params = new URLSearchParams({
+      page: String(page),
+      page_size: String(pageSize),
+    });
+    if (q.trim()) params.set("q", q.trim());
+
+    setLoading(true);
+    // setError(null);
+    const headers = authHeaders();
+    fetch(`${ENV.API_BASE}/api/v2/contracts?${params.toString()}`, {
+      headers,
+      credentials: "include",
+      signal,
+      cache: "no-store",
+    })
+      .then(async (res) => {
+        if (!res.ok) {
+          const j = await res.json().catch(() => ({}));
+          throw new Error(j?.error || `Failed to load contracts (${res.status})`);
+        }
+        return (res.json() as Promise<ApiListResponse>);
+      })
+      .then((data) => {
+        // Normalize statuses from list endpoint
+        const items = (Array.isArray(data.items) ? data.items : []).map((c: any) => ({
+          ...c,
+          status: normalizeStatusValue(c) ?? c.status, // prefer processing_status if present
+        }));
+        setContracts(items);
+        setTotal(data.total ?? items.length);
+        setRuns((prev) => {
+          const next = { ...prev };
+          for (const c of items) if (!next[c.id]) next[c.id] = { status: "idle", progress: 0 };
+          return next;
+        });
+      })
+      .catch((err: any) => {
+        console.log(err);
+        // if (err?.name !== "AbortError") setError(err?.message || "Failed to load");
+      })
+      .finally(() => setLoading(false));
+  };
+
+  const fetchUsers = async () => {
+    try {
+      setLoadingUsers(true);
+      const headers = authHeaders();
+      const res = await fetch(`${ENV.API_BASE}/api/v2/users`, {
+        headers,
+        credentials: "include",
+        cache: "no-store",
+      });
+      if (!res.ok) {
+        const msg = await res.json().catch(() => ({}));
+        throw new Error(msg?.error || `HTTP ${res.status}`);
+      }
+      const data: UserRow[] = await res.json();
+      setUsers(data);
+    } catch (e: any) {
+      console.log(e.message || "Failed to load users");
+    } finally {
+      setLoadingUsers(false);
+    }
+  };
+
+  const analyzeContract = async (externalId: string, presignedUrl?: string) => {
+    const headers = authHeaders();
+    const res = await fetch(
+      `${ENV.API_BASE}/api/v2/analyze/contract/${encodeURIComponent(externalId)}/analyze`,
+      {
+        method: "POST",
+        headers,
+        credentials: "include",
+        cache: "no-store",
+        body: JSON.stringify(presignedUrl ? { presigned_url: presignedUrl } : {}),
+      }
+    );
+    if (!res.ok) {
+      const j = await res.json().catch(() => ({}));
+      throw new Error(j?.message || j?.error || `Analyze failed (${res.status})`);
+    }
+    return res.json() as Promise<{ externalId: string; analysis_id?: string; status?: string }>;
+  };
+
+  // ----------- Status updates -----------
+  const applyContractStatus = (id: string, status?: string, updatedAt?: string) => {
+    const norm = normalizeStatusValue(status) ?? status;
+    if (!norm) return;
+
+    setContracts((prev) =>
+      prev.map((c) => (c.id === id ? { ...c, status: norm, updatedAt: updatedAt ?? c.updatedAt } : c))
+    );
+
+    if (isKnownStatus(norm)) {
+      const pct = statusToPct[norm];
+      setRuns((prev) => {
+        const cur = prev[id] ?? { status: "idle", progress: 0 };
+        return { ...prev, [id]: { status: cur.status, progress: Math.max(cur.progress, pct) } };
+      });
+    }
+  };
+
+ const userComponent = <>
+      {/* ... your non-admin content */}
+
+      {role === "ADMIN" && (
+        <section style={{ marginTop: 16, display: "grid", gridTemplateColumns: "1fr", gap: 16 }}>
+          <div className="card flat">
+            <div className="title" style={{ justifyContent: "space-between", display: "flex" }}>
+              <strong>Users</strong>
+              <div style={{ display: "flex", gap: 8 }}>
+                <button className="btn small primary" onClick={() => setShowCreate(true)}>
+                  + Create User
+                </button>
+              </div>
+            </div>
+
+            <div className="table-toolbar" style={{ gap: 8 }}>
+              <div className="muted-alt small">{total} Total</div>
+              <div style={{ marginLeft: "auto", display: "flex", gap: 6 }}>
+                <input
+                  className="field"
+                  placeholder="Search email, role, or ID…"
+                  value={q}
+                  onChange={(e) => {
+                    setQ(e.target.value);
+                    setPage(1);
+                  }}
+                  style={{ width: 260 }}
+                />
+                <div className="table-pagesize">
+                  <label className="small muted-alt" htmlFor="ps-users">Rows</label>
+                  <select
+                    id="ps-users"
+                    value={pageSize}
+                    onChange={(e) => {
+                      setPageSize(Number(e.target.value));
+                      setPage(1);
+                    }}
+                  >
+                    {[5, 10, 20, 50].map((n) => (
+                      <option key={n} value={n}>{n}</option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+            </div>
+
+            {err && <div className="muted small" style={{ color: "var(--bad)" }}>Error: {err}</div>}
+
+            <table className="table-clean">
+              <thead>
+                <tr>
+                  <th>Email</th>
+                  <th>Role</th>
+                  <th className="th-narrow">Created</th>
+                  <th className="th-narrow">ID</th>
+                </tr>
+              </thead>
+              <tbody>
+                {loadingUsers && (
+                  <tr>
+                    <td colSpan={4} className="muted">Loading users…</td>
+                  </tr>
+                )}
+
+                {!loadingUsers && paged.map((u) => (
+                  <tr key={u._id}>
+                    <td>
+                      <div className="row-title">{u.email}</div>
+                    </td>
+                    <td><span className="badge">{u.role}</span></td>
+                    <td className="muted-alt small">{formatDateTime(u.createdAt)}</td>
+                    <td className="muted-alt small">{u._id}</td>
+                  </tr>
+                ))}
+
+                {!loadingUsers && paged.length === 0 && (
+                  <tr>
+                    <td colSpan={4} className="muted">No users found.</td>
+                  </tr>
+                )}
+              </tbody>
+            </table>
+
+            <div className="pager">
+              <button className="btn small ghost-alt" disabled={pageClamped === 1} onClick={() => goto(1)}>
+                « First
+              </button>
+              <button className="btn small ghost-alt" disabled={pageClamped === 1} onClick={() => goto(pageClamped - 1)}>
+                ‹ Prev
+              </button>
+              <div className="pager-info small">
+                Page <strong>{pageClamped}</strong> of <strong>{totalPages}</strong>
+              </div>
+              <button className="btn small ghost-alt" disabled={pageClamped === totalPages} onClick={() => goto(pageClamped + 1)}>
+                Next ›
+              </button>
+              <button className="btn small ghost-alt" disabled={pageClamped === totalPages} onClick={() => goto(totalPages)}>
+                Last »
+              </button>
+            </div>
+          </div>
+
+          {showCreate && <CreateUserPanel onClose={handleCloseCreate} />}
+        </section>
+      )}
+    </>;
+
+  const startAnalyze = (id: string, presignedUrl?: string) => {
+
+    applyContractStatus(id, "queued_for_analysis",  new Date().toISOString());
+
+    analyzeContract(id, presignedUrl)
+
+      .catch((err: any) => {
+        console.log(err);
+        // stopTimersFor(id);
+        setRuns((prev) => ({ ...prev, [id]: { status: "failed", progress: 0 } }));
+        // setError(err?.message || "Analyze failed");
+      });
+  };
+
+  // const startReanalyze = (id: string) => startAnalyze(id);
+
+
+  // const resetRun = (id: string) => {
+  //   stopTimersFor(id);
+  //   setRuns((prev) => ({ ...prev, [id]: { status: "idle", progress: 0 } }));
+  // };
+
+  // ----------- Page-level polling -----------
+  useEffect(() => {
+    const controller = new AbortController();
+    getContracts(controller.signal);
+    return () => controller.abort();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [page, pageSize, q]);
+
+  useEffect(() => {
+    // fetchContractStatus()
+    const anyRunningBackend = contracts.some((c) => isRunningStatus(c.status));
+    const anyLocalRunning = Object.values(runs).some(
+      (r) => r.status === "queued" || r.status === "running"
+    );
+    const shouldPoll = anyRunningBackend || anyLocalRunning;
+    if (!shouldPoll) return;
+
+    const intId = window.setInterval(() => {
+      const controller = new AbortController();
+      getContracts(controller.signal);
+    }, 5000);
+
+    return () => window.clearInterval(intId);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [contracts, runs]);
+
+  // Clear soft timers if row goes terminal via list refresh
+  // useEffect(() => {
+  //   for (const c of contracts) {
+  //     if (isTerminalStatus(c.status)) {
+  //       if (softTimers.current[c.id]) {
+  //         clearInterval(softTimers.current[c.id]);
+  //         softTimers.current[c.id] = undefined;
+  //       }
+  //       setRuns((prev) => ({ ...prev, [c.id]: { status: "idle", progress: 0 } }));
+  //     }
+  //   }
+  // }, [contracts]);
+
+  useEffect(() => {
+    if (role === "ADMIN") fetchUsers();
+    return () => {
+      Object.values(softTimers.current).forEach((t) => t && clearInterval(t));
+      Object.values(statusPollers.current).forEach((t) => t && clearInterval(t));
+    };
+  }, []);
+
+  // ----------- UI -----------
+  function StatusCell({ label, progress }: { label: string; progress: number }) {
+    return (
+      <div>
+        <div className="muted-alt small" style={{ marginBottom: 6 }}>
+          {label}… {Math.floor(progress)}%
+        </div>
+        <div className="progress-flat">
+          <div className="progress-flat__bar" style={{ width: `${Math.floor(progress)}%` }} />
+        </div>
+      </div>
+    );
+  }
+
+  const twoColStyle: React.CSSProperties = showCreate
+    ? { display: "grid", gridTemplateColumns: "1fr 1fr", gap: 16, alignItems: "start" }
+    : {};
+
+  const MOCK_PORTFOLIO = {
+    riskByVertical: [
+      { label: "Insurance", value: 28 },
+      { label: "Municipal", value: 22 },
+      { label: "Financial Services", value: 31 },
+      { label: "General", value: 19 },
+    ],
+    potentialRecoveriesEUR: 12_500_000,
+  };
+
+  return (
+    <main className="content whitebg full-bleed">
+      {/* <div className="whitebg full-bleed"> */}
+      {/* Toolbar */}
+      <div className="card" style={{ justifyContent: "space-between" }}>
+        <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+          <h2 style={{ margin: 0 }}>Workspace</h2>
+        </div>
+        <div className="muted-alt small">Always-on: risk &amp; recovery monitoring</div>
+      </div>
+
+      {/* Contracts + Create side box */}
+      <section style={{ marginTop: 16, ...twoColStyle }}>
+        {/* LEFT: Contracts table */}
+        <div className="card flat">
+          <div className="title" style={{ justifyContent: "space-between", display: "flex" }}>
+            <strong>Contracts</strong>
+            <div style={{ display: "flex", gap: 8 }}>
+              <button className="btn small primary" onClick={() => setShowCreate(true)}>
+                + Create contract
+              </button>
+            </div>
+          </div>
+
+          {/* Controls */}
+          <div className="table-toolbar" style={{ gap: 8 }}>
+            <div className="muted-alt small">{total} Total</div>
+            <div style={{ marginLeft: "auto", display: "flex", gap: 6 }}>
+              <input
+                className="field"
+                placeholder="Search name or ID…"
+                value={q}
+                onChange={(e) => {
+                  setQ(e.target.value);
+                  setPage(1);
+                }}
+                style={{ width: 220 }}
+              />
+              <div className="table-pagesize">
+                <label className="small muted-alt" htmlFor="ps">Rows</label>
+                <select
+                  id="ps"
+                  value={pageSize}
+                  onChange={(e) => {
+                    setPageSize(Number(e.target.value));
+                    setPage(1);
+                  }}
+                >
+                  {[5, 10, 20, 50].map((n) => (
+                    <option key={n} value={n}>
+                      {n}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </div>
+          </div>
+
+          {/* {error && <div className="small" style={{ color: "var(--danger)" }}>{error}</div>}
+          {loading && <div className="small muted-alt">Loading…</div>} */}
+
+          <table className="table-clean">
+            <thead>
+              <tr>
+                <th>Name</th>
+                <th className="th-narrow">ID</th>
+                <th>Status</th>
+                <th>Actions</th>
+              </tr>
+            </thead>
+            <tbody>
+              {contracts.map((c) => {
+                const local = runs[c.id] ?? { status: "idle", progress: 0 };
+                const hasBackend = isKnownStatus(c.status);
+                const backendRunning = hasBackend && isRunningStatus(c.status);
+                const backendTerminal = hasBackend && isTerminalStatus(c.status);
+                const backendPct = hasBackend ? statusToPct[c.status as keyof typeof statusToPct] : 0;
+
+                const localRunning = local.status === "queued" || local.status === "running";
+
+                const showBackendProgress = backendRunning;
+                const showLocalProgress = !showBackendProgress && localRunning && !backendTerminal;
+
+                const progress = showBackendProgress
+                  ? backendPct
+                  : showLocalProgress
+                    ? local.progress
+                    : 0;
+
+                const progressLabel = showBackendProgress
+                  ? formatStatus(c.status)
+                  : showLocalProgress
+                    ? (c.status === "analysis_completed" || c.status === "analysis_failed"
+                      ? "re-analyzing"
+                      : "analyzing")
+                    : formatStatus(c.status);
+
+                const terminal = backendTerminal;
+
+                return (
+                  <tr key={c.id}>
+                    <td>
+                      <div className="row-title">{c.name}</div>
+                      <div className="row-sub muted-alt">
+                        {c.updatedAt ? `Updated ${new Date(c.updatedAt).toLocaleString()}` : "—"}
+                      </div>
+                    </td>
+                    <td className="muted-alt">{c.id}</td>
+                    <td>
+                      {showBackendProgress || showLocalProgress ? (
+                        <StatusCell label={progressLabel} progress={progress} />
+                      ) : terminal ? (
+                        <>
+                          {c.status === "analysis_completed" && (
+                            <span className="stat--ok">Completed ✓</span>
+                          )}
+                          {c.status === "analysis_failed" && (
+                            <span className="stat--bad">Failed</span>
+                          )}
+                        </>
+                      ) : (
+                        <span className="muted-alt small">
+                          {isKnownStatus(c.status) ? formatStatus(c.status) : "—"}
+                        </span>
+                      )}
+                    </td>
+                    <td className="td-actions">
+                      {c.status === "analysis_completed" && (
+                        <a className="btn small" href={`/contract/${c.id}`}>View</a>
+                      )}
+
+                      {(() => {
+                        const local = runs[c.id] ?? { status: "idle", progress: 0 };
+                        const hasBackend = isKnownStatus(c.status);
+                        const backendRunning = hasBackend && isRunningStatus(c.status);
+                        const backendTerminal = hasBackend && isTerminalStatus(c.status);
+                        const localRunning = local.status === "queued" || local.status === "running";
+                        const busy = backendRunning || localRunning;
+
+                        if (busy) {
+                          return (
+                            <button className="btn small" disabled>
+                              {backendRunning ? "Analyzing…" : "Re-analyzing…"}
+                            </button>
+                          );
+                        }
+
+                        return (
+                          <button
+                            className="btn small primary"
+                            onClick={() => startAnalyze(c.id)}
+                            title={backendTerminal ? "Re-run analysis" : "Start analysis"}
+                          >
+                            {backendTerminal ? "Re-analyze" : (c.status === "uploaded" ? "Analyze" : "Analyze")}
+                          </button>
+                        );
+                      })()}
+                    </td>
+
+                  </tr>
+                );
+              })}
+              {!loading && contracts.length === 0 && (
+                <tr>
+                  <td colSpan={4} className="muted">No contracts found.</td>
+                </tr>
+              )}
+            </tbody>
+          </table>
+
+          {/* Pagination */}
+          <div className="pager">
+            <button className="btn small ghost-alt" disabled={page === 1} onClick={() => goto(1)}>
+              « First
+            </button>
+            <button className="btn small ghost-alt" disabled={page === 1} onClick={() => goto(page - 1)}>
+              ‹ Prev
+            </button>
+            <div className="pager-info small">
+              Page <strong>{page}</strong> of <strong>{totalPages}</strong>
+            </div>
+            <button
+              className="btn small ghost-alt"
+              disabled={page === totalPages}
+              onClick={() => goto(page + 1)}
+            >
+              Next ›
+            </button>
+            <button
+              className="btn small ghost-alt"
+              disabled={page === totalPages}
+              onClick={() => goto(totalPages)}
+            >
+              Last »
+            </button>
+          </div>
+        </div>
+
+        {/* RIGHT: Create contract panel */}
+        {showCreate && <CreateContractCard onClose={handleCloseCreate} />}
+      </section>
+
+      {/* Role + Create side box */}
+      {role === "ADMIN" && <section style={{ marginTop: 16, ...twoColStyle }}>
+        <div className="card flat">
+          <div className="title" style={{ justifyContent: "space-between", display: "flex" }}>
+            <strong>Users</strong>
+            <div style={{ display: "flex", gap: 8 }}>
+              <button className="btn small primary" onClick={() => setShowCreate(true)}>
+                + Create User
+              </button>
+            </div>
+          </div>
+
+          {/* Controls */}
+          <div className="table-toolbar" style={{ gap: 8 }}>
+            <div className="muted-alt small">{total} Total</div>
+            <div style={{ marginLeft: "auto", display: "flex", gap: 6 }}>
+              <input
+                className="field"
+                placeholder="Search name or ID…"
+                value={q}
+                onChange={(e) => {
+                  setQ(e.target.value);
+                  setPage(1);
+                }}
+                style={{ width: 220 }}
+              />
+              <div className="table-pagesize">
+                <label className="small muted-alt" htmlFor="ps">Rows</label>
+                <select
+                  id="ps"
+                  value={pageSize}
+                  onChange={(e) => {
+                    setPageSize(Number(e.target.value));
+                    setPage(1);
+                  }}
+                >
+                  {[5, 10, 20, 50].map((n) => (
+                    <option key={n} value={n}>
+                      {n}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </div>
+          </div>
+          <table className="table-clean">
+            <thead>
+              <tr>
+                <th>Name</th>
+                <th className="th-narrow">ID</th>
+                <th>Status</th>
+                <th>Actions</th>
+              </tr>
+            </thead>
+            <tbody>
+              {contracts.map((c) => {
+                const local = runs[c.id] ?? { status: "idle", progress: 0 };
+                const hasBackend = isKnownStatus(c.status);
+                const backendRunning = hasBackend && isRunningStatus(c.status);
+                const backendTerminal = hasBackend && isTerminalStatus(c.status);
+                const backendPct = hasBackend ? statusToPct[c.status as keyof typeof statusToPct] : 0;
+
+                const localRunning = local.status === "queued" || local.status === "running";
+
+                const showBackendProgress = backendRunning;
+                const showLocalProgress = !showBackendProgress && localRunning && !backendTerminal;
+
+                const progress = showBackendProgress
+                  ? backendPct
+                  : showLocalProgress
+                    ? local.progress
+                    : 0;
+
+                const progressLabel = showBackendProgress
+                  ? formatStatus(c.status)
+                  : showLocalProgress
+                    ? (c.status === "analysis_completed" || c.status === "analysis_failed"
+                      ? "re-analyzing"
+                      : "analyzing")
+                    : formatStatus(c.status);
+
+                const terminal = backendTerminal;
+
+                return (
+                  <tr key={c.id}>
+                    <td>
+                      <div className="row-title">{c.name}</div>
+                      <div className="row-sub muted-alt">
+                        {c.updatedAt ? `Updated ${new Date(c.updatedAt).toLocaleString()}` : "—"}
+                      </div>
+                    </td>
+                    <td className="muted-alt">{c.id}</td>
+                    <td>
+                      {showBackendProgress || showLocalProgress ? (
+                        <StatusCell label={progressLabel} progress={progress} />
+                      ) : terminal ? (
+                        <>
+                          {c.status === "analysis_completed" && (
+                            <span className="stat--ok">Completed ✓</span>
+                          )}
+                          {c.status === "analysis_failed" && (
+                            <span className="stat--bad">Failed</span>
+                          )}
+                        </>
+                      ) : (
+                        <span className="muted-alt small">
+                          {isKnownStatus(c.status) ? formatStatus(c.status) : "—"}
+                        </span>
+                      )}
+                    </td>
+                    <td className="td-actions">
+                      {c.status === "analysis_completed" && (
+                        <a className="btn small" href={`/contract/${c.id}`}>View</a>
+                      )}
+
+                      {(() => {
+                        const local = runs[c.id] ?? { status: "idle", progress: 0 };
+                        const hasBackend = isKnownStatus(c.status);
+                        const backendRunning = hasBackend && isRunningStatus(c.status);
+                        const backendTerminal = hasBackend && isTerminalStatus(c.status);
+                        const localRunning = local.status === "queued" || local.status === "running";
+                        const busy = backendRunning || localRunning;
+
+                        if (busy) {
+                          return (
+                            <button className="btn small" disabled>
+                              {backendRunning ? "Analyzing…" : "Re-analyzing…"}
+                            </button>
+                          );
+                        }
+
+                        return (
+                          <button
+                            className="btn small primary"
+                            onClick={() => startAnalyze(c.id)}
+                            title={backendTerminal ? "Re-run analysis" : "Start analysis"}
+                          >
+                            {backendTerminal ? "Re-analyze" : (c.status === "uploaded" ? "Analyze" : "Analyze")}
+                          </button>
+                        );
+                      })()}
+                    </td>
+
+                  </tr>
+                );
+              })}
+              {!loading && contracts.length === 0 && (
+                <tr>
+                  <td colSpan={4} className="muted">No contracts found.</td>
+                </tr>
+              )}
+            </tbody>
+          </table>
+
+          {/* Pagination */}
+          <div className="pager">
+            <button className="btn small ghost-alt" disabled={page === 1} onClick={() => goto(1)}>
+              « First
+            </button>
+            <button className="btn small ghost-alt" disabled={page === 1} onClick={() => goto(page - 1)}>
+              ‹ Prev
+            </button>
+            <div className="pager-info small">
+              Page <strong>{page}</strong> of <strong>{totalPages}</strong>
+            </div>
+            <button
+              className="btn small ghost-alt"
+              disabled={page === totalPages}
+              onClick={() => goto(page + 1)}
+            >
+              Next ›
+            </button>
+            <button
+              className="btn small ghost-alt"
+              disabled={page === totalPages}
+              onClick={() => goto(totalPages)}
+            >
+              Last »
+            </button>
+          </div>
+        </div>
+
+        {/* RIGHT: Create user panel */}
+        {showCreate && <CreateContractCard onClose={handleCloseCreate} />}
+      </section>}
+
+      {/* Charts */}
+      <section className="grid grid-3" style={{ marginTop: 16 }}>
+        <PortfolioIRRLine points={irrSeries} />
+        <RiskBreakdownBar
+          items={MOCK_PORTFOLIO.riskByVertical.map(({ label, value }) => ({
+            label,
+            pct: value,
+          }))}
+        />
+        <RecoveryDoughnut valueEUR={MOCK_PORTFOLIO.potentialRecoveriesEUR} />
+      </section>
+    </main>
+  );
+}

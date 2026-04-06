@@ -1,0 +1,57 @@
+openapi: 3.0.3
+info:
+  title: SAI–CRI API
+  version: 2.0.0
+  description: >
+    Upload contracts, analyze with LLM, and generate briefs & portfolio summaries.
+servers:
+  - url: http://localhost:8080
+tags:
+  - name: Auth
+  - name: Contracts
+  - name: Analysis
+  - name: Portfolio
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+  schemas:
+    Role: { type: string, enum: [ADMIN, ANALYST, VIEWER] }
+    Sector: { type: string, enum: [financial_services, municipal, insurance, general] }
+    AnalysisMode: { type: string, enum: [fast, standard, comprehensive, gallagher_pilot] }
+    ExecStatus: { type: string, enum: [queued, running, completed, failed] }
+    Phase: { type: string, enum: [detection, decision, monitoring] }
+paths:
+  /api/v2/auth/login:
+    post:
+      tags: [Auth]
+      summary: Email/password login
+  /api/v2/contracts:
+    get:
+      tags: [Contracts]
+      summary: List contracts
+    post:
+      tags: [Contracts]
+      summary: Create contract metadata
+  /api/v2/upload/contract:
+    post:
+      tags: [Contracts]
+      summary: Direct upload contract (multipart) → S3
+  /api/v2/contracts/{id}/runs:
+    post:
+      tags: [Analysis]
+      summary: Start an analysis run for a contract
+  /api/v2/runs/{runId}:
+    get:
+      tags: [Analysis]
+      summary: Get run status/progress
+  /api/v2/contracts/{id}/brief:
+    get:
+      tags: [Analysis]
+      summary: Get the latest board-ready brief
+  /api/v2/portfolio/summary:
+    get:
+      tags: [Portfolio]
+      summary: Aggregated KPIs, risk counts, recovery totals

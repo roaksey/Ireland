@@ -1,0 +1,687 @@
+
+import { useEffect, useMemo, useRef, useState } from "react";
+import { useParams, Link } from "react-router-dom";
+import { ENV } from "../env";
+import { authHeaders, logOutToken } from "../utils/func.inc";
+
+/** -------------------------------------------------------------
+ * Types (API) — supports BOTH legacy and the new "result.data" shape
+ * ------------------------------------------------------------- */
+type ContractStatusResp = {
+  _id?: string;
+  externalId: string;
+  processing_status: string;
+  last_analysis?: string;
+  last_error?: string;
+  updatedAt?: string;
+  createdAt?: string;
+};
+
+/** Legacy shapes (kept for backwards-compat) */
+type MixtralAudit = {
+  timestamps?: { started_utc?: string; ended_utc?: string };
+  source_summary?: { input_files?: number; input_pages?: number; extraction_notes?: string };
+};
+
+type MixtralParty = { name?: string; role?: string };
+
+type MixtralContract = {
+  external_id?: string;
+  title?: string;
+  parties?: MixtralParty[];
+  effective_date?: string;
+  signature_date?: string;
+  governing_law?: string;
+  term?: { type?: string; duration?: string; start_date?: string; end_date?: string };
+  scope?: { work_description?: string; deliverables?: string[] };
+  price_and_payments?: {
+    pricing_structure?: string;
+    currency?: string;
+    contract_price?: string | number;
+    payment_terms_summary?: string;
+    advance_payment_pct_range?: string;
+    retention_pct_range?: string;
+    milestone_allocation_guidance?: string;
+  };
+  schedule?: {
+    notice_to_proceed?: string;
+    substantial_completion_target?: string;
+    final_completion_target?: string;
+    liquidated_damages_free_float?: string;
+  };
+  performance_security?: { performance_bond_pct_range?: string; parent_company_guarantee?: string; warranty_security_range?: string };
+  warranties?: { defects_liability_period_months_range?: string; warranty_scope_summary?: string; spare_parts_and_oem_pass_through?: string };
+  ld_terms?: {
+    delay_LDs?: {
+      rate_per_day_pct_of_contract_price_range?: string;
+      cap_pct_of_contract_price_range?: string;
+      business_rationale?: string;
+    };
+    performance_LDs?: {
+      aggregate_cap_pct_of_contract_price_range?: string;
+      business_rationale?: string;
+    };
+    overall_LD_cap_pct_of_contract_price_range?: string;
+  };
+  performance_guarantees?: {
+    availability_range?: string;
+    net_output_MW_range?: string;
+    heat_rate_or_efficiency_range?: string;
+    emissions_and_environmental?: string;
+    testing_protocol?: string;
+  };
+  change_management?: { procedure_summary?: string; site_conditions?: string; owner_changes?: string };
+  risk_allocation?: { single_point_responsibility?: string; force_majeure_summary?: string; consequential_damages_waiver?: string; insurance_requirements?: string };
+  hse_and_quality?: { hse_program?: string; quality_management?: string };
+  indemnities_and_ip?: { third_party_indemnity?: string; ip_and_licenses?: string };
+  termination?: { for_cause?: string; for_convenience?: string; contractor_termination?: string };
+  dispute_resolution?: { tiered_process?: string; arbitration?: string; interim_relief?: string };
+};
+
+type MixtralClassification = {
+  domain?: string;
+  agreement_family?: string;
+  agreement_type_leaf?: string;
+  is_turnkey?: boolean;
+  pricing_model?: string;
+  includes_performance_guarantees?: boolean;
+  includes_schedule_LDs?: boolean;
+  includes_performance_LDs?: boolean;
+  includes_performance_bond?: boolean;
+  owner_single_counterparty_interface?: boolean;
+  notes?: string;
+};
+
+type MixtralResultLegacy = {
+  taxonomy_version?: string;
+  model?: string;
+  audit?: MixtralAudit;
+  contract?: MixtralContract;
+  classification?: MixtralClassification;
+  analysis?: { executive_summary?: string; risk_summary?: string };
+  user_final?: { classification?: MixtralClassification };
+};
+
+/** Latest analysis response supports either legacy {result: MixtralResultLegacy}
+ *  or new {result: { data: ApiData; raw?: any }}. We'll type result as 'any' and normalize. */
+type LatestAnalysisResp = {
+  contract_id: string;
+  analysis_id: string;
+  status: "queued" | "completed" | "failed";
+  execution_status: "queued" | "running" | "completed" | "failed";
+  phase?: "detection" | "decision" | "monitoring";
+  progress?: number;
+  updatedAt?: string;
+  result?: any; // legacy or new
+};
+
+/** ------------ Helpers ------------ */
+const statusToPct: Record<string, number> = {
+  created: 0,
+  upload_token_issued: 5,
+  upload_initiated: 8,
+  uploaded: 10,
+  ingest_started: 12,
+  text_extracted: 15,
+  queued_for_analysis: 20,
+  analysis_started: 25,
+  detection_running: 40,
+  decision_running: 85,
+  monitoring_enrolled: 95,
+  analysis_completed: 100,
+  analysis_failed: 100,
+};
+
+const TERMINAL = new Set(["analysis_completed", "analysis_failed"]);
+const RUNNING = new Set([
+  "ingest_started",
+  "text_extracted",
+  "queued_for_analysis",
+  "analysis_started",
+  "detection_running",
+  "decision_running",
+  "monitoring_enrolled",
+]);
+
+const fmtDate = (s?: string) => {
+  if (!s) return "—";
+  const d = new Date(s);
+  return isNaN(d.getTime()) ? s : d.toLocaleString();
+};
+
+// function safe<T>(v: any, def: T): T { return v == null ? def : v; }
+
+/** ------------ Parse & map to UI ------------ */
+type WorkflowStep = { name: string; status: string };
+
+type Ui = {
+  meta: { taxonomyVersion?: string; model?: string };
+  file: {
+    external_id?: string;
+    file_name?: string;
+    mime_type?: string;
+    size_bytes?: number;
+    title?: string;
+    currency?: string;
+  };
+  categorization: {
+    gptCategory?: string;
+    gptSubcat?: string;
+    gptConfidencePct?: number | null;
+    userSelectedCategory?: string;
+    userSelectedSubcategory?: string;
+    userSelectionTs?: string;
+  };
+  workflow: { status?: string; steps: WorkflowStep[]; percent: number };
+  rawSummary?: {
+    document_title?: string;
+    document_type?: string;
+    effective_date?: string;
+    governing_law?: string;
+    jurisdiction_venue?: string;
+    currency?: string;
+    parties?: Array<{ name?: string; role?: string }>;
+    project_name?: string;
+    project_location?: string;
+    key_risks?: Array<{ issue?: string; detail?: string; mitigation?: string }>;
+  };
+  // Legacy-only sections (will be empty under new schema)
+  contract?: MixtralContract;
+  classificationModel?: MixtralClassification;
+  classificationUser?: MixtralClassification;
+  analysis?: { executive_summary?: string; risk_summary?: string };
+  auditMeta?: MixtralAudit;
+};
+
+/** Detect if 'result' is legacy */
+function isLegacyResult(result: any): result is MixtralResultLegacy {
+  return !!(result && (result.contract || result.classification || result.analysis));
+}
+
+function buildWorkflowFromAudit(audit?: MixtralAudit): { steps: WorkflowStep[]; percent: number } {
+  const started = audit?.timestamps?.started_utc;
+  const ended = audit?.timestamps?.ended_utc;
+  const steps: WorkflowStep[] = [];
+  if (started) steps.push({ name: "started", status: "completed" });
+  if (ended) steps.push({ name: "completed", status: "completed" });
+  const total = steps.length || 1;
+  const percent = Math.round((steps.filter(s => s.status === "completed").length / total) * 100);
+  return { steps, percent };
+}
+
+/** New mapper: tolerate both shapes */
+function mapToUi(latest: LatestAnalysisResp | null): Ui | null {
+  if (!latest?.result) return null;
+
+  // Legacy
+  if (isLegacyResult(latest.result)) {
+    const data = latest.result as MixtralResultLegacy;
+    const { steps, percent } = buildWorkflowFromAudit(data.audit);
+    const modelCat = data.classification;
+    const userCat = data.user_final?.classification;
+    const c = data.contract || {};
+    const rawSummary: Ui["rawSummary"] = {
+      document_title: c.title,
+      document_type: modelCat?.agreement_type_leaf || modelCat?.agreement_family || modelCat?.domain,
+      effective_date: c.effective_date,
+      governing_law: c.governing_law,
+      jurisdiction_venue: undefined,
+      currency: c.price_and_payments?.currency,
+      parties: (c.parties || []).map(p => ({ name: p?.name, role: p?.role })),
+      project_name: undefined,
+      project_location: undefined,
+      key_risks: [],
+    };
+    return {
+      meta: { taxonomyVersion: data.taxonomy_version, model: data.model },
+      file: { external_id: c.external_id, title: c.title, currency: c.price_and_payments?.currency },
+      categorization: {
+        gptCategory: modelCat?.agreement_family || modelCat?.domain,
+        gptSubcat: modelCat?.agreement_type_leaf,
+        gptConfidencePct: null,
+        userSelectedCategory: userCat?.agreement_family || userCat?.domain,
+        userSelectedSubcategory: userCat?.agreement_type_leaf,
+        userSelectionTs: undefined,
+      },
+      workflow: { status: latest?.status, steps, percent: typeof latest?.progress === "number" ? latest!.progress! : percent },
+      rawSummary,
+      contract: c,
+      classificationModel: modelCat,
+      classificationUser: userCat,
+      analysis: data.analysis,
+      auditMeta: data.audit,
+    };
+  }
+
+  // New schema
+  const api: any | undefined = latest?.result?.data;
+  if (!api) return {
+    meta: { taxonomyVersion: undefined, model: latest?.result?.raw?.model },
+    file: { external_id: latest?.contract_id },
+    categorization: { gptCategory: undefined, gptSubcat: undefined, gptConfidencePct: null, userSelectedCategory: undefined, userSelectedSubcategory: undefined, userSelectionTs: undefined },
+    workflow: { status: latest?.status, steps: [], percent: latest?.progress ?? 0 },
+    rawSummary: {},
+  };
+
+  const metaModel = latest?.result?.raw?.model as string | undefined;
+  const docType = api.contract_metadata?.contract_type;
+  const rawSummary: Ui["rawSummary"] = {
+    document_title: undefined,
+    document_type: docType,
+    effective_date: undefined,
+    governing_law: undefined,
+    jurisdiction_venue: undefined,
+    currency: undefined,
+    parties: [],
+    project_name: undefined,
+    project_location: undefined,
+    key_risks: [],
+  };
+
+  return {
+    meta: { taxonomyVersion: undefined, model: metaModel },
+    file: { external_id: api.contract_metadata?.contract_id, title: api.contract_metadata?.contract_type },
+    categorization: {
+      gptCategory: api.contract_metadata?.contract_type,
+      gptSubcat: undefined,
+      gptConfidencePct: null,
+      userSelectedCategory: undefined,
+      userSelectedSubcategory: undefined,
+      userSelectionTs: undefined,
+    },
+    workflow: { status: latest?.status, steps: [], percent: typeof latest?.progress === "number" ? latest.progress! : 0 },
+    rawSummary,
+    contract: undefined,
+    classificationModel: undefined,
+    classificationUser: undefined,
+    analysis: undefined,
+    auditMeta: undefined,
+  };
+}
+
+/** ------------ Small UI helpers ------------ */
+// const YesNo = ({ v }: { v: boolean | undefined }) => (
+//   <span className={`badge ${v ? 'success' : 'muted'}`}>{v ? 'Yes' : 'No'}</span>
+// );
+
+function ListOrDash({ items }: { items?: (string | undefined)[] }) {
+  if (!items || items.length === 0) return <span>—</span>;
+  return (
+    <ul className="small muted-alt" style={{ margin: 0, paddingLeft: 16 }}>
+      {items.filter(Boolean).map((it, i) => <li key={i}>{it}</li>)}
+    </ul>
+  );
+}
+
+/** -------------------------------------------------------------
+ * Page
+ * ------------------------------------------------------------- */
+export default function ContractPage() {
+  const { id = "unknown" } = useParams();
+  const [status, setStatus] = useState<ContractStatusResp | null>(null);
+  const [latest, setLatest] = useState<LatestAnalysisResp | null>(null);
+  const [ui, setUi] = useState<Ui | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [err, setErr] = useState<string | null>(null);
+
+  const pollRef = useRef<number | null>(null);
+
+
+  async function fetchStatus() {
+    const headers = authHeaders();
+    const r = await fetch(`${ENV.API_BASE}/api/v2/contracts/${encodeURIComponent(id)}/status`, { headers, credentials: "include" });
+    if (!r.ok) {
+      logOutToken();
+      throw new Error(`status ${r.status}`);
+    }
+    return (await r.json()) as ContractStatusResp;
+  }
+
+  async function fetchLatest() {
+    const headers = authHeaders();
+    const r = await fetch(`${ENV.API_BASE}/api/v2/contracts/${encodeURIComponent(id)}/analysis/latest`, { headers, credentials: "include" });
+    if (!r.ok) {
+      logOutToken();
+      throw new Error(`latest ${r.status}`);
+    }
+    return (await r.json()) as LatestAnalysisResp;
+  }
+
+  async function loadOnce() {
+    setLoading(true);
+    setErr(null);
+    try {
+      const [s, l] = await Promise.allSettled([fetchStatus(), fetchLatest()]);
+      if (s.status === "fulfilled") setStatus(s.value);
+      if (l.status === "fulfilled") {
+        setLatest(l.value);
+        setUi(mapToUi(l.value));
+      }
+    } catch (e: any) {
+      setErr(e?.message || String(e));
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  useEffect(() => {
+    loadOnce();
+    return () => {
+      if (pollRef.current) window.clearInterval(pollRef.current);
+      pollRef.current = null;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [id]);
+
+  useEffect(() => {
+    const s = status?.processing_status;
+    const running = s && RUNNING.has(s);
+    const notTerminal = s && !TERMINAL.has(s);
+
+    if (running || notTerminal) {
+      if (pollRef.current) return;
+      pollRef.current = window.setInterval(loadOnce, 1500) as unknown as number;
+    } else {
+      if (pollRef.current) {
+        window.clearInterval(pollRef.current);
+        pollRef.current = null;
+      }
+    }
+  }, [status?.processing_status]); // eslint-disable-line
+
+  const domainoSplit = (item: any) => {
+    return item.split(": ");
+  }
+
+  const statusPct = useMemo(() => (typeof statusToPct[status?.processing_status || ""] === "number" ? statusToPct[status?.processing_status || ""] : undefined), [status?.processing_status]);
+
+  /** Pull out "new API" for charts/cards */
+  const apiData: any | undefined = latest?.result?.data as any | undefined;
+
+  /** ===========================================================
+   *  CARDS & CHARTS AS VARIABLES — WITH ANCHOR IDS
+   *  =========================================================== */
+
+  const CardDisclaimer = (
+    <div id="card-disclaimer" className="card">
+      <div className="title">📜 Disclaimer</div>
+      <div className="smaller muted-alt">
+        {apiData?.disclaimer}
+      </div>
+    </div>
+  );
+
+  const CardOverview = (
+    <div id="card-overview" className="card">
+      <div className="title">📡 Overview</div>
+      <ul className="small muted-alt">
+        <li><strong>Processing status:</strong> {status?.processing_status?.replace?.(/_/g, " ") || "—"} {statusPct != null && <span className="muted-alt">({statusPct}%)</span>}</li>
+        <li><strong>Execution status:</strong> {latest?.execution_status || "—"}</li>
+        <li><strong>Phase:</strong> {latest?.phase || "—"}</li>
+        <li><strong>Progress:</strong> {latest?.progress ?? "—"}%</li>
+        <li><strong>Updated:</strong> {fmtDate(latest?.updatedAt || status?.updatedAt)}</li>
+        <li><strong>Model:</strong> {ui?.meta.model || "—"}</li>
+      </ul>
+    </div>
+  );
+
+  const CardContractOverview = (
+    <div id="card-contract-overview" className="card">
+      <div className="title">📑 Contract Overview</div>
+      <ul className="small muted-alt">
+        <li><strong>Contract Type:</strong> {apiData?.overview?.contract_type || "-"}</li>
+        <li><strong>Core Dynamic:</strong> {apiData?.overview?.core_dynamic || "-"}</li>
+        <li><strong>State of Play:</strong> {apiData?.overview?.state_of_play || "-"}</li>
+      </ul>
+    </div>
+  );
+
+  const CardAtlas = (
+    <div id="card-atlas" className="card">
+      <div className="title">📚 Clause Atlas</div>
+      {apiData?.clause_atlas?.length ? (
+        <ul className="small muted-alt">
+          {apiData?.clause_atlas.map((c: any, i: number) => (
+            <li key={i} style={{ marginBottom: 10 }}>
+              {c.clause_number && <div style={{ fontWeight: 700, marginBottom: 4 }}>Clause {c.clause_number}</div>}
+              {c.clause_name && <div className="muted-alt" style={{ whiteSpace: "pre-wrap" }}><strong>{c.clause_name}</strong></div>}
+              {c.plain_meaning && <div className="muted-alt" style={{ whiteSpace: "pre-wrap" }}><strong>Plain meaning:</strong> {c.plain_meaning}</div>}
+              {c.why_it_matters && <div className="muted-alt" style={{ whiteSpace: "pre-wrap" }}><strong>Why it matters:</strong> {c.why_it_matters}</div>}
+              {c.value_erosion_return_on_investment_impact && (
+                <div className="muted-alt"><strong>Return on Investment Impact:</strong> {c.value_erosion_return_on_investment_impact}</div>
+              )}
+              {c.collapse_precedent && (
+                <div className="muted-alt" style={{ whiteSpace: "pre-wrap" }}>
+                  <strong>Collapse Precedent:</strong> {c.collapse_precedent}
+                </div>
+              )}
+              {c.fix_precedent && <div className="muted-alt"><strong>Fix Precedent:</strong> {c.fix_precedent}</div>}
+              {c.clause_match && <div className="muted-alt"><strong>Clause Match:</strong> {c.clause_match}</div>}
+              {c.sources && (
+                <div className="muted-alt" style={{ whiteSpace: "pre-wrap" }}>
+                  <strong>Sources:</strong>
+                  <ul className="small muted-alt">
+                    {c.sources.map((d: any, j: number) => (
+                      <li key={j}>{d}</li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+            </li>
+          ))}
+        </ul>
+      ) : <div className="muted-alt">No clause entries reported.</div>}
+    </div>
+  );
+
+  const CardPrecedents = (
+  <div id="card-precedents" className="card">
+    <div className="title">🗂️ Precedents</div>
+    {apiData?.precedents_expanded?.length ? (
+      <ul className="small muted-alt">
+        {apiData.precedents_expanded.map((p: any, i: number) => (
+          <li key={i} style={{ marginBottom: 12 }}>
+            {p.name && (
+              <div style={{ fontWeight: 700, marginBottom: 4 }}>{p.name}</div>
+            )}
+            {p.jurisdiction && (
+              <div className="muted-alt" style={{ whiteSpace: "pre-wrap" }}>
+                <strong>Jurisdiction:</strong> {p.jurisdiction}
+              </div>
+            )}
+            {p.years && (
+              <div className="muted-alt" style={{ whiteSpace: "pre-wrap" }}>
+                <strong>Years:</strong> {p.years}
+              </div>
+            )}
+            {p.sources && (
+              <div className="muted-alt" style={{ whiteSpace: "pre-wrap" }}>
+                <strong>Sources:</strong>
+                <ul className="small muted-alt">
+                  {p.sources.map((s: string, j: number) => (
+                    <li key={j}>{s}</li>
+                  ))}
+                </ul>
+              </div>
+            )}
+          </li>
+        ))}
+      </ul>
+    ) : (
+      <div className="muted-alt">No precedent entries reported.</div>
+    )}
+  </div>
+);
+
+
+  const CardTimeline = (
+    <div id="card-timeline" className="card">
+      <div className="title">🧩 Domino Timeline</div>
+      {apiData?.domino_timeline?.length ? (
+        <ul className="small muted-alt">
+          {apiData.domino_timeline.map((d: any, i: number) => (
+            <li key={i}><strong>{domainoSplit(d)[0]}:</strong> {domainoSplit(d)[1]}</li>
+          ))}
+        </ul>
+      ) : <div className="muted small">—</div>}
+    </div>
+  );
+
+  const CardRipple = (
+    <div id="card-ripples" className="card">
+      <div className="title">🌊 Ripple Effects</div>
+      {apiData?.ripple_effects?.length ? (
+        <ul className="small muted-alt">
+          {apiData.ripple_effects.map((r: any, i: number) => (
+            <li key={i}><strong>{domainoSplit(r)[0]}:</strong> {domainoSplit(r)[1]}</li>
+          ))}
+        </ul>
+      ) : <div className="muted small">—</div>}
+    </div>
+  );
+
+  const CardRecommendations = (
+    <div id="card-recos" className="card">
+      <div className="title">🧠 Recommendations</div>
+      <div className="grid grid-3 small muted">
+        <div>
+          <div style={{ fontWeight: 700, marginBottom: 6 }}>Immediate</div>
+          <ListOrDash items={apiData?.recommendations?.immediate_actions} />
+        </div>
+        <div>
+          <div style={{ fontWeight: 700, marginBottom: 6 }}>Levers</div>
+          <ListOrDash items={apiData?.recommendations?.negotiation_levers} />
+        </div>
+        <div>
+          <div style={{ fontWeight: 700, marginBottom: 6 }}>Board</div>
+          <ListOrDash items={apiData?.recommendations?.board_decision_points} />
+        </div>
+      </div>
+    </div>
+  );
+
+  const CardErosionLens = (
+    <div id="card-value-erosion-lens" className="card">
+      <div className="title">📉 Value Erosion Lens</div>
+      <div className="muted-alt">{apiData?.value_erosion_lens}</div>
+    </div>
+  );
+
+  const CardTaxComplianceOverlay = (
+    <div id="card-tax-and-compliance-overlay" className="card">
+      <div className="title">🏛️ Tax & Compliance Overlay</div>
+      {apiData?.tax_and_compliance_overlay?.length ? (
+        <ul className="small muted-alt">
+          {apiData.tax_and_compliance_overlay.map((r: any, i: number) => (
+            <li key={i}><strong>{r.topic}:</strong> {r.details}</li>
+          ))}
+        </ul>
+      ) : <div className="muted small">—</div>}
+    </div>
+  );
+
+  /** Sidebar links */
+  const sidebarLinks = [
+    { id: "card-disclaimer", label: "📜 Disclaimer" },
+    { id: "card-contract-overview", label: "📑 Contract Overview" },
+    { id: "card-overview", label: "📡 Overview" },
+    { id: "card-atlas", label: "📚 Clause Atlas" },
+    { id: "card-precedents", label: "🗂️ Precedents" },
+    { id: "card-value-erosion-lens", label: "📉 Value Erosion Lens" },
+    { id: "card-tax-and-compliance-overlay", label: "🏛️ Tax & Compliance Overlay" },
+    { id: "card-timeline", label: "🧩 Domino Timeline" },
+    { id: "card-ripples", label: "🌊 Ripple Effects" },
+    { id: "card-recos", label: "🧠 Recommendations" },
+  ];
+
+  return (
+    <div className="app">
+      {/* LEFT SIDEBAR */}
+      <aside className="sidebar">
+        <div className="brand" style={{ marginBottom: 10 }}>
+          <span className="dot" />
+          <span>SAI-CRS</span>
+        </div>
+
+        <div className="side-card" style={{ marginBottom: 12 }}>
+          <div className="small">Contract</div>
+          <div style={{ fontWeight: 800, marginTop: 4, lineHeight: 1.3 }}>Latest Analysis</div>
+          <div className="small" style={{ marginTop: 8 }}>ID: {id}</div>
+          <div className="small">Status:&nbsp;<strong>{status?.processing_status?.replace?.(/_/g, " ") || "unknown"}</strong>{statusPct != null && <span className="muted-alt"> &nbsp;({statusPct}%)</span>}</div>
+          <div className="small muted">Updated: {fmtDate(latest?.updatedAt || status?.updatedAt)}</div>
+        </div>
+
+        <nav className="nav">
+          {sidebarLinks.map((l) => (
+            <a key={l.id} href={`#${l.id}`}>{l.label}</a>
+          ))}
+        </nav>
+
+        <div style={{ marginTop: 16, display: "grid", gap: 8 }}>
+          <Link to="/dashboard" className="btn ghost">← Back to dashboard</Link>
+        </div>
+      </aside>
+
+      {/* RIGHT CONTENT */}
+      <div className="content">
+        <div className="whitebg full-bleed">
+          <main className="container section">
+            <div className="toolbar" style={{ justifyContent: "space-between", display: "flex", alignItems: "center", gap: 12 }}>
+              <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+                <h2 style={{ margin: 0 }}>📑 Contract Analysis</h2>
+              </div>
+              <div className="muted-alt small">Contract ID: {id}</div>
+            </div>
+
+            {err && <div className="card" style={{ color: "var(--danger)", marginTop: 12 }}>Failed to load: {err}</div>}
+            {loading && <div className="card" style={{ marginTop: 12 }}>Loading latest analysis…</div>}
+            {!ui && !loading && (
+              <div className="card" style={{ marginTop: 12 }}>
+                {status?.processing_status === "analysis_failed" ? "Analysis failed. Please re-run from the dashboard." : "No completed analysis yet. This page will auto-refresh when the analysis finishes."}
+              </div>
+            )}
+
+            {ui && (
+              <>
+                <section className="grid grid-1" style={{ marginTop: 12 }}>
+                  {CardDisclaimer}
+                </section>
+                <section className="grid grid-2" style={{ marginTop: 12 }}>
+                  {CardContractOverview}
+                  {CardOverview}
+                </section>
+
+                <section className="grid grid-1" style={{ marginTop: 12 }}>
+                  {CardAtlas}
+                </section>
+
+                <section className="grid grid-1" style={{ marginTop: 12 }}>
+                  {CardPrecedents}
+                </section>
+                <section className="grid grid-1" style={{ marginTop: 12 }}>
+                  {CardErosionLens}
+                </section>
+
+                <section className="grid grid-1" style={{ marginTop: 12 }}>
+                  {CardTaxComplianceOverlay}
+                </section>
+
+                <section className="grid grid-1" style={{ marginTop: 12 }}>
+                  {CardTimeline}
+                </section>
+
+                <section className="grid grid-1" style={{ marginTop: 12 }}>
+                  {CardRipple}
+                </section>
+
+                <section className="grid grid-1" style={{ marginTop: 12 }}>
+                  {CardRecommendations}
+                </section>
+              </>
+            )}
+          </main>
+        </div>
+      </div>
+    </div>
+  );
+}

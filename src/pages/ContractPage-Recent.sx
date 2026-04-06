@@ -1,0 +1,950 @@
+import { useEffect, useMemo, useRef, useState } from "react";
+import { useParams, Link } from "react-router-dom";
+
+// 🧩 Charts
+// import GaugeDoughnut from "../components/charts/GaugeDoughnut";
+// import BarHorizontal from "../components/charts/BarHorizontal";
+// import RadarVulnerabilities from "../components/charts/RadarVulnerabilities";
+// import LineTrend from "../components/charts/LineTrend";
+// import RiskBreakdownBar from "../components/charts/RiskBreakdownBar";
+import { EpcCharts } from "./mixtralCharts.x";
+import { ENV } from "../env";
+
+/** ------------ Types (API) ------------ */
+type ContractStatusResp = {
+  _id?: string;
+  externalId: string;
+  processing_status: string;
+  last_analysis?: string;
+  last_error?: string;
+  updatedAt?: string;
+  createdAt?: string;
+};
+
+type MixtralAudit = {
+  timestamps?: {
+    started_utc?: string;
+    ended_utc?: string;
+  };
+  source_summary?: {
+    input_files?: number;
+    input_pages?: number;
+    extraction_notes?: string;
+  };
+};
+
+type MixtralParty = { name?: string; role?: string };
+
+type MixtralContract = {
+  external_id?: string;
+  title?: string;
+  parties?: MixtralParty[];
+  effective_date?: string;
+  signature_date?: string;
+  governing_law?: string;
+  term?: {
+    type?: string;
+    duration?: string;
+    start_date?: string;
+    end_date?: string;
+  };
+  scope?: {
+    work_description?: string;
+    deliverables?: string[];
+  };
+  price_and_payments?: {
+    pricing_structure?: string;
+    currency?: string;
+    contract_price?: string | number;
+    payment_terms_summary?: string;
+    advance_payment_pct_range?: string;
+    retention_pct_range?: string;
+    milestone_allocation_guidance?: string;
+  };
+  schedule?: {
+    notice_to_proceed?: string;
+    substantial_completion_target?: string;
+    final_completion_target?: string;
+    liquidated_damages_free_float?: string;
+  };
+  performance_security?: {
+    performance_bond_pct_range?: string;
+    parent_company_guarantee?: string;
+    warranty_security_range?: string;
+  };
+  warranties?: {
+    defects_liability_period_months_range?: string;
+    warranty_scope_summary?: string;
+    spare_parts_and_oem_pass_through?: string;
+  };
+  ld_terms?: {
+    delay_LDs?: {
+      rate_per_day_pct_of_contract_price_range?: string;
+      cap_pct_of_contract_price_range?: string;
+      business_rationale?: string;
+    };
+    performance_LDs?: {
+      aggregate_cap_pct_of_contract_price_range?: string;
+      business_rationale?: string;
+    };
+    overall_LD_cap_pct_of_contract_price_range?: string;
+  };
+  performance_guarantees?: {
+    availability_range?: string;
+    net_output_MW_range?: string;
+    heat_rate_or_efficiency_range?: string;
+    emissions_and_environmental?: string;
+    testing_protocol?: string;
+  };
+  change_management?: {
+    procedure_summary?: string;
+    site_conditions?: string;
+    owner_changes?: string;
+  };
+  risk_allocation?: {
+    single_point_responsibility?: string;
+    force_majeure_summary?: string;
+    consequential_damages_waiver?: string;
+    insurance_requirements?: string;
+  };
+  hse_and_quality?: {
+    hse_program?: string;
+    quality_management?: string;
+  };
+  indemnities_and_ip?: {
+    third_party_indemnity?: string;
+    ip_and_licenses?: string;
+  };
+  termination?: {
+    for_cause?: string;
+    for_convenience?: string;
+    contractor_termination?: string;
+  };
+  dispute_resolution?: {
+    tiered_process?: string;
+    arbitration?: string;
+    interim_relief?: string;
+  };
+};
+
+type MixtralClassification = {
+  domain?: string;
+  agreement_family?: string;
+  agreement_type_leaf?: string;
+  is_turnkey?: boolean;
+  pricing_model?: string;
+  includes_performance_guarantees?: boolean;
+  includes_schedule_LDs?: boolean;
+  includes_performance_LDs?: boolean;
+  includes_performance_bond?: boolean;
+  owner_single_counterparty_interface?: boolean;
+  notes?: string;
+};
+
+type MixtralResult = {
+  taxonomy_version?: string;
+  model?: string;
+  audit?: MixtralAudit;
+  contract?: MixtralContract;
+  classification?: MixtralClassification;
+  analysis?: {
+    executive_summary?: string;
+    risk_summary?: string;
+  };
+  user_final?: {
+    classification?: MixtralClassification;
+  };
+};
+
+type LatestAnalysisResp = {
+  contract_id: string;
+  analysis_id: string;
+  status: "queued" | "completed" | "failed";
+  execution_status: "queued" | "running" | "completed" | "failed";
+  phase?: "detection" | "decision" | "monitoring";
+  progress?: number;
+  updatedAt?: string;
+  result?: MixtralResult;
+};
+
+/** ------------ Helpers ------------ */
+const statusToPct: Record<string, number> = {
+  created: 0,
+  upload_token_issued: 5,
+  upload_initiated: 8,
+  uploaded: 10,
+  ingest_started: 12,
+  text_extracted: 15,
+  queued_for_analysis: 20,
+  analysis_started: 25,
+  detection_running: 40,
+  decision_running: 85,
+  monitoring_enrolled: 95,
+  analysis_completed: 100,
+  analysis_failed: 100,
+};
+
+const TERMINAL = new Set(["analysis_completed", "analysis_failed"]);
+const RUNNING = new Set([
+  "ingest_started",
+  "text_extracted",
+  "queued_for_analysis",
+  "analysis_started",
+  "detection_running",
+  "decision_running",
+  "monitoring_enrolled",
+]);
+
+const fmtDate = (s?: string) => {
+  if (!s) return "—";
+  const d = new Date(s);
+  return isNaN(d.getTime()) ? s : d.toLocaleString();
+};
+
+function safe<T>(v: any, def: T): T { return v == null ? def : v; }
+
+/** ------------ Parse & map to UI ------------ */
+type WorkflowStep = { name: string; status: string };
+type AuditEvent = { event?: string; actor?: string; timestamp_utc?: string; data?: any };
+
+type Ui = {
+  meta: { taxonomyVersion?: string; model?: string };
+  file: {
+    external_id?: string;
+    file_name?: string;
+    mime_type?: string;
+    size_bytes?: number;
+    title?: string;
+    currency?: string;
+  };
+  categorization: {
+    gptCategory?: string;
+    gptSubcat?: string;
+    gptConfidencePct?: number | null;
+    userSelectedCategory?: string;
+    userSelectedSubcategory?: string;
+    userSelectionTs?: string;
+  };
+  workflow: { status?: string; steps: WorkflowStep[]; percent: number };
+  audit: AuditEvent[];
+  rawSummary?: {
+    document_title?: string;
+    document_type?: string;
+    effective_date?: string;
+    governing_law?: string;
+    jurisdiction_venue?: string;
+    currency?: string;
+    parties?: Array<{ name?: string; role?: string }>;
+    project_name?: string;
+    project_location?: string;
+    key_risks?: Array<{ issue?: string; detail?: string; mitigation?: string }>;
+  };
+  // NEW: expose full contract + classif + analysis for dedicated cards
+  contract?: MixtralContract;
+  classificationModel?: MixtralClassification;
+  classificationUser?: MixtralClassification;
+  analysis?: { executive_summary?: string; risk_summary?: string };
+  auditMeta?: MixtralAudit;
+};
+
+function buildWorkflowFromAudit(audit?: MixtralAudit): { steps: WorkflowStep[]; percent: number } {
+  const started = audit?.timestamps?.started_utc;
+  const ended = audit?.timestamps?.ended_utc;
+
+  const steps: WorkflowStep[] = [];
+  if (started) steps.push({ name: "started", status: "completed" });
+  if (ended) steps.push({ name: "completed", status: "completed" });
+
+  const total = steps.length || 1;
+  const percent = Math.round((steps.filter(s => s.status === "completed").length / total) * 100);
+  return { steps, percent };
+}
+
+function mapToUi(latest: LatestAnalysisResp | null): Ui | null {
+  const data = latest?.result;
+  if (!data) return null;
+
+  const { steps, percent } = buildWorkflowFromAudit(data.audit);
+
+  const modelCat = data.classification;
+  const userCat = data.user_final?.classification;
+
+  const c = data.contract || {};
+  const rawSummary: Ui["rawSummary"] = {
+    document_title: c.title,
+    document_type: modelCat?.agreement_type_leaf || modelCat?.agreement_family || modelCat?.domain,
+    effective_date: c.effective_date,
+    governing_law: c.governing_law,
+    jurisdiction_venue: undefined,
+    currency: c.price_and_payments?.currency,
+    parties: (c.parties || []).map(p => ({ name: p?.name, role: p?.role })),
+    project_name: undefined,
+    project_location: undefined,
+    key_risks: [],
+  };
+
+  return {
+    meta: { taxonomyVersion: data.taxonomy_version, model: data.model },
+    file: {
+      external_id: c.external_id,
+      title: c.title,
+      currency: c.price_and_payments?.currency,
+      file_name: undefined,
+      mime_type: undefined,
+      size_bytes: undefined,
+    },
+    categorization: {
+      gptCategory: modelCat?.agreement_family || modelCat?.domain,
+      gptSubcat: modelCat?.agreement_type_leaf,
+      gptConfidencePct: null,
+      userSelectedCategory: userCat?.agreement_family || userCat?.domain,
+      userSelectedSubcategory: userCat?.agreement_type_leaf,
+      userSelectionTs: undefined,
+    },
+    workflow: { status: latest?.status, steps, percent: typeof latest?.progress === "number" ? latest!.progress! : percent },
+    audit: [],
+    rawSummary,
+    contract: c,
+    classificationModel: modelCat,
+    classificationUser: userCat,
+    analysis: data.analysis,
+    auditMeta: data.audit,
+  };
+}
+
+/** ------------ Chart data builders (unchanged) ------------ */
+const RISK_BUCKETS: Array<{label: string; match: RegExp}> = [
+  { label: "Payment / Retention", match: /(retention|payment|invoice|final payment|interest)/i },
+  { label: "Title / Liens / Encumbrances", match: /(title|lien|encumber|waiver)/i },
+  { label: "Liability / Caps / Consequentials", match: /(liability cap|cap|consequential|damages)/i },
+  { label: "Indemnities / Insurance", match: /(indemn|insurance|proceeds)/i },
+  { label: "Warranty / Vendor Risk", match: /(warrant(y|ies)|vendor)/i },
+  { label: "Schedule / LDs", match: /(schedule|completion|ld|liquidated)/i },
+  { label: "Change Orders / FM / Law", match: /(change order|force majeure|change in law)/i },
+  { label: "Partial Use / Acceptance", match: /(partial use|deemed acceptance)/i },
+  { label: "Owner-Supplied Equipment", match: /(owner-supplied|owner supplied|equipment)/i },
+];
+
+function bucketsFromKeyRisks(key_risks: Ui["rawSummary"]['key_risks'] | undefined) {
+  const counts = new Map<string, number>();
+  RISK_BUCKETS.forEach(b => counts.set(b.label, 0));
+  const total = (key_risks || []).length || 1;
+
+  (key_risks || []).forEach(r => {
+    const hay = `${r?.issue || ""} ${r?.detail || ""}`.trim();
+    let matched = false;
+    for (const b of RISK_BUCKETS) {
+      if (b.match.test(hay)) {
+        counts.set(b.label, (counts.get(b.label) || 0) + 1);
+        matched = true;
+      }
+    }
+    if (!matched) counts.set("Other", (counts.get("Other") || 0) + 1);
+  });
+
+  const labels: string[] = [];
+  const values: number[] = [];
+  const itemsForBreakdown: Array<{label: string; pct: number}> = [];
+
+  for (const [label, n] of counts.entries()) {
+    if (n === 0) continue;
+    const pct = Math.round((n / total) * 100);
+    labels.push(label);
+    values.push(pct);
+    itemsForBreakdown.push({ label, pct });
+  }
+  return { labels, values, itemsForBreakdown };
+}
+
+function radarItemsFromKeyRisks(key_risks: Ui["rawSummary"]['key_risks'] | undefined) {
+  const top = (key_risks || []).slice(0, 6);
+  if (!top.length) return [{ label: "No reported risks", value: 1 }];
+  return top.map(r => ({ label: (r?.issue || "Risk").toString(), value: 8 }));
+}
+
+function trendFromWorkflow(steps: WorkflowStep[]) {
+  const labels = steps.map(s => s.name);
+  const unit = steps.length ? Math.round(100 / steps.length) : 100;
+  const values = steps.map((_, i) => unit * (i + 1));
+  return { labels, values };
+}
+
+/** ------------ Small UI helpers ------------ */
+const YesNo = ({ v }: { v: boolean | undefined }) => (
+  <span className={`badge ${v ? 'success' : 'muted'}`}>{v ? 'Yes' : 'No'}</span>
+);
+
+function ListOrDash({ items }: { items?: (string | undefined)[] }) {
+  if (!items || items.length === 0) return <span>—</span>;
+  return (
+    <ul className="small muted" style={{ margin: 0, paddingLeft: 16 }}>
+      {items.filter(Boolean).map((it, i) => <li key={i}>{it}</li>)}
+    </ul>
+  );
+}
+
+/** ------------ Page ------------ */
+export default function ContractPage() {
+  const { id = "unknown" } = useParams();
+  const [status, setStatus] = useState<ContractStatusResp | null>(null);
+  const [latest, setLatest] = useState<LatestAnalysisResp | null>(null);
+  const [ui, setUi] = useState<Ui | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [err, setErr] = useState<string | null>(null);
+
+  const pollRef = useRef<number | null>(null);
+
+  function authHeader() {
+    const token = localStorage.getItem("token") || "";
+    return { Authorization: `Bearer ${token}` };
+    }
+
+  async function fetchStatus() {
+    const r = await fetch(`${ENV.API_BASE}/api/v2/contracts/${encodeURIComponent(id)}/status`, { headers: authHeader(), credentials: "include" });
+    if (!r.ok) throw new Error(`status ${r.status}`);
+    return (await r.json()) as ContractStatusResp;
+  }
+
+  async function fetchLatest() {
+    const r = await fetch(`${ENV.API_BASE}/api/v2/contracts/${encodeURIComponent(id)}/analysis/latest`, { headers: authHeader(), credentials: "include" });
+    if (!r.ok) throw new Error(`latest ${r.status}`);
+    return (await r.json()) as LatestAnalysisResp;
+  }
+
+  async function loadOnce() {
+    setLoading(true);
+    setErr(null);
+    try {
+      const [s, l] = await Promise.allSettled([fetchStatus(), fetchLatest()]);
+      if (s.status === "fulfilled") setStatus(s.value);
+      if (l.status === "fulfilled") {
+        setLatest(l.value);
+        setUi(mapToUi(l.value));
+      }
+    } catch (e: any) {
+      setErr(e?.message || String(e));
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  useEffect(() => {
+    loadOnce();
+    return () => {
+      if (pollRef.current) window.clearInterval(pollRef.current);
+      pollRef.current = null;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [id]);
+
+  useEffect(() => {
+    const s = status?.processing_status;
+    const running = s && RUNNING.has(s);
+    const notTerminal = s && !TERMINAL.has(s);
+
+    if (running || notTerminal) {
+      if (pollRef.current) return;
+      pollRef.current = window.setInterval(loadOnce, 1500) as unknown as number;
+    } else {
+      if (pollRef.current) {
+        window.clearInterval(pollRef.current);
+        pollRef.current = null;
+      }
+    }
+  }, [status?.processing_status]); // eslint-disable-line
+
+  const statusPct = useMemo(() => (typeof statusToPct[status?.processing_status || ""] === "number" ? statusToPct[status?.processing_status || ""] : undefined), [status?.processing_status]);
+
+  // ----- Chart data derived from UI -----
+  const keyRisks = ui?.rawSummary?.key_risks;
+  const riskBuckets = useMemo(() => bucketsFromKeyRisks(keyRisks), [keyRisks]);
+  const radarItems = useMemo(() => radarItemsFromKeyRisks(keyRisks), [keyRisks]);
+  const trend = useMemo(() => trendFromWorkflow(ui?.workflow?.steps || []), [ui?.workflow?.steps]);
+
+  /** ===========================================================
+   *  CARDS & CHARTS AS VARIABLES — WITH ANCHOR IDS
+   *  =========================================================== */
+
+  const CardOverview = (
+    <div id="card-overview" className="card">
+      <div className="title">📡 Overview</div>
+      <ul className="small muted">
+        <li><strong>Processing status:</strong> {status?.processing_status?.replace?.(/_/g, " ") || "—"} {statusPct != null && <span className="muted">({statusPct}%)</span>}</li>
+        <li><strong>Execution status:</strong> {latest?.execution_status || "—"}</li>
+        <li><strong>Phase:</strong> {latest?.phase || "—"}</li>
+        <li><strong>Progress:</strong> {latest?.progress ?? "—"}%</li>
+        <li><strong>Updated:</strong> {fmtDate(latest?.updatedAt || status?.updatedAt)}</li>
+        <li><strong>Taxonomy version:</strong> {ui?.meta.taxonomyVersion || "—"}</li>
+        {/* <li><strong>Model:</strong> {ui?.meta.model || "—"}</li> */}
+      </ul>
+    </div>
+  );
+
+  const CardAudit = (
+    <div id="card-audit" className="card">
+      <div className="title">🧾 Audit</div>
+      <ul className="small muted">
+        <li><strong>Started (UTC):</strong> {fmtDate(ui?.auditMeta?.timestamps?.started_utc)}</li>
+        <li><strong>Ended (UTC):</strong> {fmtDate(ui?.auditMeta?.timestamps?.ended_utc)}</li>
+        <li><strong>Input files:</strong> {ui?.auditMeta?.source_summary?.input_files ?? "—"}</li>
+        <li><strong>Input pages:</strong> {ui?.auditMeta?.source_summary?.input_pages ?? "—"}</li>
+        <li style={{whiteSpace:'pre-wrap'}}><strong>Extraction notes:</strong> {ui?.auditMeta?.source_summary?.extraction_notes || "—"}</li>
+      </ul>
+    </div>
+  );
+
+  const CardFile = (
+    <div id="card-file" className="card">
+      <div className="title">📎 File</div>
+      <ul className="small muted">
+        <li><strong>External ID:</strong> {ui?.file.external_id || "—"}</li>
+        <li><strong>Title:</strong> {ui?.file.title || "—"}</li>
+        <li><strong>Currency:</strong> {ui?.file.currency || "—"}</li>
+      </ul>
+    </div>
+  );
+
+  const CardGptSuggestion = (
+    <div id="card-gpt-suggestion" className="card">
+      <div className="title">🤖 Model Classification</div>
+      <ul className="small muted">
+        <li><strong>Family:</strong> {ui?.classificationModel?.agreement_family || ui?.categorization.gptCategory || "—"}</li>
+        <li><strong>Type:</strong> {ui?.classificationModel?.agreement_type_leaf || ui?.categorization.gptSubcat || "—"}</li>
+        <li><strong>Turnkey:</strong> <YesNo v={ui?.classificationModel?.is_turnkey} /></li>
+        <li><strong>Pricing model:</strong> {ui?.classificationModel?.pricing_model || "—"}</li>
+        <li><strong>Perf. guarantees:</strong> <YesNo v={ui?.classificationModel?.includes_performance_guarantees} /></li>
+        <li><strong>Schedule LDs:</strong> <YesNo v={ui?.classificationModel?.includes_schedule_LDs} /></li>
+        <li><strong>Performance LDs:</strong> <YesNo v={ui?.classificationModel?.includes_performance_LDs} /></li>
+        <li><strong>Performance bond:</strong> <YesNo v={ui?.classificationModel?.includes_performance_bond} /></li>
+        <li><strong>Single counterparty interface:</strong> <YesNo v={ui?.classificationModel?.owner_single_counterparty_interface} /></li>
+        {ui?.classificationModel?.notes && <li style={{whiteSpace:'pre-wrap'}}><strong>Notes:</strong> {ui?.classificationModel?.notes}</li>}
+      </ul>
+    </div>
+  );
+
+  const CardUserClassification = (
+    <div id="card-user-classification" className="card">
+      <div className="title">🧑‍⚖️ User Final Classification</div>
+      <ul className="small muted">
+        <li><strong>Family:</strong> {ui?.classificationUser?.agreement_family || "—"}</li>
+        <li><strong>Type:</strong> {ui?.classificationUser?.agreement_type_leaf || "—"}</li>
+        <li><strong>Turnkey:</strong> <YesNo v={ui?.classificationUser?.is_turnkey} /></li>
+        <li><strong>Pricing model:</strong> {ui?.classificationUser?.pricing_model || "—"}</li>
+        <li><strong>Perf. guarantees:</strong> <YesNo v={ui?.classificationUser?.includes_performance_guarantees} /></li>
+        <li><strong>Schedule LDs:</strong> <YesNo v={ui?.classificationUser?.includes_schedule_LDs} /></li>
+        <li><strong>Performance LDs:</strong> <YesNo v={ui?.classificationUser?.includes_performance_LDs} /></li>
+        <li><strong>Performance bond:</strong> <YesNo v={ui?.classificationUser?.includes_performance_bond} /></li>
+        <li><strong>Single counterparty interface:</strong> <YesNo v={ui?.classificationUser?.owner_single_counterparty_interface} /></li>
+      </ul>
+    </div>
+  );
+
+  const CardWorkflow = (
+    <div id="card-workflow" className="card">
+      <div className="title">🛠️ Workflow — {ui?.workflow.status || "—"} <span className="muted small">({ui?.workflow.percent ?? 0}% complete)</span></div>
+      <div className="small" style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
+        {(ui?.workflow.steps || []).map((s, i) => (
+          <span key={s.name + i} className="badge" style={{ padding: "4px 8px", borderRadius: 999, background: s.status === "completed" ? "var(--success-ghost)" : s.status === "running" ? "var(--warning-ghost)" : "var(--muted-ghost)", color: "var(--text)", border: "1px solid var(--border)" }}>
+            {s.name} • {s.status}
+          </span>
+        ))}
+        {!ui?.workflow.steps?.length && <span className="muted">No steps reported.</span>}
+      </div>
+    </div>
+  );
+
+  const CardSummaryDocument = (
+    <div id="card-document" className="card">
+      <div className="title">📄 Document</div>
+      <ul className="small muted">
+        <li><strong>Title:</strong> {ui?.rawSummary?.document_title || "—"}</li>
+        <li><strong>Type:</strong> {ui?.rawSummary?.document_type || "—"}</li>
+        {ui?.rawSummary?.effective_date && <li><strong>Effective date:</strong> {ui?.rawSummary?.effective_date || "—"}</li>}
+        {ui?.contract?.signature_date && <li><strong>Signature date:</strong> {ui?.contract?.signature_date || "—"}</li>}
+        {ui?.rawSummary?.governing_law && <li><strong>Governing law:</strong> {ui?.rawSummary?.governing_law || "—"}</li>}
+        {ui?.rawSummary?.jurisdiction_venue && <li><strong>Venue:</strong> {ui?.rawSummary?.jurisdiction_venue || "—"}</li>}
+        <li><strong>Currency:</strong> {ui?.rawSummary?.currency || "—"}</li>
+        <li><strong>External ID (in doc):</strong> {id || "—"}</li>
+      </ul>
+    </div>
+  );
+
+  const CardSummaryParties = (
+    <div id="card-parties" className="card">
+      <div className="title">👥 Parties</div>
+      <ul className="small muted">
+        {safe(ui?.rawSummary?.parties, []).length
+          ? ui?.rawSummary?.parties!.map((p, i) => (
+              <li key={i}><strong>{p.name || "—"}</strong> — {p.role || "—"}</li>
+            ))
+          : <li>—</li>}
+      </ul>
+    </div>
+  );
+
+  const CardScope = (
+    <div id="card-scope" className="card">
+      <div className="title">🧱 Scope</div>
+      <div className="small muted" style={{ whiteSpace: 'pre-wrap' }}>{ui?.contract?.scope?.work_description || '—'}</div>
+      <div style={{ marginTop: 8 }}>
+        <strong className="small">Deliverables</strong>
+        <ListOrDash items={ui?.contract?.scope?.deliverables} />
+      </div>
+    </div>
+  );
+
+  const CardPricePayments = (
+    <div id="card-price" className="card">
+      <div className="title">💵 Price & Payments</div>
+      <ul className="small muted">
+        <li><strong>Pricing structure:</strong> {ui?.contract?.price_and_payments?.pricing_structure || '—'}</li>
+        <li><strong>Currency:</strong> {ui?.contract?.price_and_payments?.currency || '—'}</li>
+        <li><strong>Contract price:</strong> {ui?.contract?.price_and_payments?.contract_price ?? '—'}</li>
+        <li style={{whiteSpace:'pre-wrap'}}><strong>Payment terms:</strong> {ui?.contract?.price_and_payments?.payment_terms_summary || '—'}</li>
+        <li><strong>Advance %:</strong> {ui?.contract?.price_and_payments?.advance_payment_pct_range || '—'}</li>
+        <li><strong>Retention %:</strong> {ui?.contract?.price_and_payments?.retention_pct_range || '—'}</li>
+        <li style={{whiteSpace:'pre-wrap'}}><strong>Milestone guidance:</strong> {ui?.contract?.price_and_payments?.milestone_allocation_guidance || '—'}</li>
+      </ul>
+    </div>
+  );
+
+  const CardSchedule = (
+    <div id="card-schedule" className="card">
+      <div className="title">📆 Schedule</div>
+      <ul className="small muted">
+        {ui?.contract?.schedule?.notice_to_proceed && <li><strong>NTP:</strong> {ui?.contract?.schedule?.notice_to_proceed || '—'}</li>}
+        <li><strong>Substantial Completion:</strong> {ui?.contract?.schedule?.substantial_completion_target || '—'}</li>
+        <li><strong>Final Completion:</strong> {ui?.contract?.schedule?.final_completion_target || '—'}</li>
+        <li style={{whiteSpace:'pre-wrap'}}><strong>LDs / Free Float:</strong> {ui?.contract?.schedule?.liquidated_damages_free_float || '—'}</li>
+      </ul>
+    </div>
+  );
+
+  const CardPerfSecurity = (
+    <div id="card-perfsec" className="card">
+      <div className="title">🛡️ Performance Security</div>
+      <ul className="small muted">
+        <li><strong>Performance bond:</strong> {ui?.contract?.performance_security?.performance_bond_pct_range || '—'}</li>
+        <li style={{whiteSpace:'pre-wrap'}}><strong>PCG:</strong> {ui?.contract?.performance_security?.parent_company_guarantee || '—'}</li>
+        <li><strong>Warranty security:</strong> {ui?.contract?.performance_security?.warranty_security_range || '—'}</li>
+      </ul>
+    </div>
+  );
+
+  const CardWarranties = (
+    <div id="card-warranties" className="card">
+      <div className="title">🧰 Warranties</div>
+      <ul className="small muted">
+        <li><strong>DLP months:</strong> {ui?.contract?.warranties?.defects_liability_period_months_range || '—'}</li>
+        <li style={{whiteSpace:'pre-wrap'}}><strong>Scope:</strong> {ui?.contract?.warranties?.warranty_scope_summary || '—'}</li>
+        <li style={{whiteSpace:'pre-wrap'}}><strong>Spare parts / OEM:</strong> {ui?.contract?.warranties?.spare_parts_and_oem_pass_through || '—'}</li>
+      </ul>
+    </div>
+  );
+
+  const CardLDs = (
+    <div id="card-lds" className="card">
+      <div className="title">⏱️ Liquidated Damages</div>
+      <ul className="small muted">
+        <li><strong>Delay rate/day:</strong> {ui?.contract?.ld_terms?.delay_LDs?.rate_per_day_pct_of_contract_price_range || '—'}</li>
+        <li><strong>Delay cap:</strong> {ui?.contract?.ld_terms?.delay_LDs?.cap_pct_of_contract_price_range || '—'}</li>
+        <li style={{whiteSpace:'pre-wrap'}}><strong>Delay rationale:</strong> {ui?.contract?.ld_terms?.delay_LDs?.business_rationale || '—'}</li>
+        <li><strong>Performance cap (agg):</strong> {ui?.contract?.ld_terms?.performance_LDs?.aggregate_cap_pct_of_contract_price_range || '—'}</li>
+        <li style={{whiteSpace:'pre-wrap'}}><strong>Performance rationale:</strong> {ui?.contract?.ld_terms?.performance_LDs?.business_rationale || '—'}</li>
+        <li><strong>Overall LD cap:</strong> {ui?.contract?.ld_terms?.overall_LD_cap_pct_of_contract_price_range || '—'}</li>
+      </ul>
+    </div>
+  );
+
+  const CardPerfGuarantees = (
+    <div id="card-perf-guarantees" className="card">
+      <div className="title">📈 Performance Guarantees</div>
+      <ul className="small muted">
+        <li><strong>Availability:</strong> {ui?.contract?.performance_guarantees?.availability_range || '—'}</li>
+        <li><strong>Net output (MW):</strong> {ui?.contract?.performance_guarantees?.net_output_MW_range || '—'}</li>
+        <li><strong>Heat rate / efficiency:</strong> {ui?.contract?.performance_guarantees?.heat_rate_or_efficiency_range || '—'}</li>
+        <li style={{whiteSpace:'pre-wrap'}}><strong>Emissions / environmental:</strong> {ui?.contract?.performance_guarantees?.emissions_and_environmental || '—'}</li>
+        <li style={{whiteSpace:'pre-wrap'}}><strong>Testing protocol:</strong> {ui?.contract?.performance_guarantees?.testing_protocol || '—'}</li>
+      </ul>
+    </div>
+  );
+
+  const CardChangeMgmt = (
+    <div id="card-change-mgmt" className="card">
+      <div className="title">🔁 Change Management</div>
+      <ul className="small muted">
+        <li style={{whiteSpace:'pre-wrap'}}><strong>Procedure:</strong> {ui?.contract?.change_management?.procedure_summary || '—'}</li>
+        <li style={{whiteSpace:'pre-wrap'}}><strong>Site conditions:</strong> {ui?.contract?.change_management?.site_conditions || '—'}</li>
+        <li style={{whiteSpace:'pre-wrap'}}><strong>Owner changes:</strong> {ui?.contract?.change_management?.owner_changes || '—'}</li>
+      </ul>
+    </div>
+  );
+
+  const CardRiskAlloc = (
+    <div id="card-risk-alloc" className="card">
+      <div className="title">⚖️ Risk Allocation</div>
+      <ul className="small muted">
+        <li style={{whiteSpace:'pre-wrap'}}><strong>Single-point responsibility:</strong> {ui?.contract?.risk_allocation?.single_point_responsibility || '—'}</li>
+        <li style={{whiteSpace:'pre-wrap'}}><strong>Force majeure:</strong> {ui?.contract?.risk_allocation?.force_majeure_summary || '—'}</li>
+        <li style={{whiteSpace:'pre-wrap'}}><strong>Consequentials waiver:</strong> {ui?.contract?.risk_allocation?.consequential_damages_waiver || '—'}</li>
+        <li style={{whiteSpace:'pre-wrap'}}><strong>Insurance:</strong> {ui?.contract?.risk_allocation?.insurance_requirements || '—'}</li>
+      </ul>
+    </div>
+  );
+
+  const CardHseQuality = (
+    <div id="card-hse" className="card">
+      <div className="title">🦺 HSE & Quality</div>
+      <ul className="small muted">
+        <li style={{whiteSpace:'pre-wrap'}}><strong>HSE program:</strong> {ui?.contract?.hse_and_quality?.hse_program || '—'}</li>
+        <li style={{whiteSpace:'pre-wrap'}}><strong>Quality management:</strong> {ui?.contract?.hse_and_quality?.quality_management || '—'}</li>
+      </ul>
+    </div>
+  );
+
+  const CardIndemnitiesIP = (
+    <div id="card-indemnities" className="card">
+      <div className="title">🧾 Indemnities & IP</div>
+      <ul className="small muted">
+        <li style={{whiteSpace:'pre-wrap'}}><strong>Third-party indemnity:</strong> {ui?.contract?.indemnities_and_ip?.third_party_indemnity || '—'}</li>
+        <li style={{whiteSpace:'pre-wrap'}}><strong>IP & licenses:</strong> {ui?.contract?.indemnities_and_ip?.ip_and_licenses || '—'}</li>
+      </ul>
+    </div>
+  );
+
+  const CardTermination = (
+    <div id="card-termination" className="card">
+      <div className="title">🧯 Termination</div>
+      <ul className="small muted">
+        <li style={{whiteSpace:'pre-wrap'}}><strong>For cause:</strong> {ui?.contract?.termination?.for_cause || '—'}</li>
+        <li style={{whiteSpace:'pre-wrap'}}><strong>For convenience:</strong> {ui?.contract?.termination?.for_convenience || '—'}</li>
+        <li style={{whiteSpace:'pre-wrap'}}><strong>Contractor termination:</strong> {ui?.contract?.termination?.contractor_termination || '—'}</li>
+      </ul>
+    </div>
+  );
+
+  const CardDisputes = (
+    <div id="card-disputes" className="card">
+      <div className="title">⚖️ Dispute Resolution</div>
+      <ul className="small muted">
+        <li style={{whiteSpace:'pre-wrap'}}><strong>Tiered process:</strong> {ui?.contract?.dispute_resolution?.tiered_process || '—'}</li>
+        <li style={{whiteSpace:'pre-wrap'}}><strong>Arbitration:</strong> {ui?.contract?.dispute_resolution?.arbitration || '—'}</li>
+        <li style={{whiteSpace:'pre-wrap'}}><strong>Interim relief:</strong> {ui?.contract?.dispute_resolution?.interim_relief || '—'}</li>
+      </ul>
+    </div>
+  );
+
+  const CardSummaryRisks = (
+    <div id="card-key-risks" className="card">
+      <div className="title">⚠️ Key Risks</div>
+      <ul className="small muted">
+        {safe(ui?.rawSummary?.key_risks, []).length
+          ? ui?.rawSummary?.key_risks!.map((r, i) => (
+              <li key={i} style={{ marginBottom: 6 }}>
+                <strong>{r.issue || "Risk"}</strong>
+                <div className="muted">Detail: {r.detail || "—"}</div>
+                <div className="muted">Mitigation: {r.mitigation || "—"}</div>
+              </li>
+            ))
+          : <li>—</li>}
+      </ul>
+    </div>
+  );
+
+  const CardSummaryProject = (
+    <div id="card-project" className="card">
+      <div className="title">🏗️ Project</div>
+      <ul className="small muted">
+        <li><strong>Name:</strong> {ui?.rawSummary?.project_name || "—"}</li>
+        <li><strong>Location:</strong> {ui?.rawSummary?.project_location || "—"}</li>
+      </ul>
+    </div>
+  );
+
+  const CardExecutive = (
+    <div id="card-exec" className="card">
+      <div className="title">📝 Executive Summary</div>
+      <div className="small muted" style={{ whiteSpace: 'pre-wrap' }}>{ui?.analysis?.executive_summary || '—'}</div>
+    </div>
+  );
+
+  const CardRiskSummary = (
+    <div id="card-risk-summary" className="card">
+      <div className="title">🧮 Risk Summary</div>
+      <div className="small muted" style={{ whiteSpace: 'pre-wrap' }}>{ui?.analysis?.risk_summary || '—'}</div>
+    </div>
+  );
+
+  // ---- Charts ----
+  // const ChartGaugeConfidence = (
+  //   <div id="chart-gauge">
+  //     <GaugeDoughnut valuePct={ui?.categorization.gptConfidencePct || 0} label="Model classification confidence" />
+  //   </div>
+  // );
+
+  // const ChartWorkflowTrend = (
+  //   <div id="chart-trend">
+  //     <LineTrend labels={trend.labels} values={trend.values} subtitle="Cumulative progression across workflow steps" />
+  //   </div>
+  // );
+
+  // const ChartRiskMix = (
+  //   <div id="chart-risk-mix">
+  //     <BarHorizontal labels={riskBuckets.labels} values={riskBuckets.values} title="Risk topic mix (% of reported key risks)" />
+  //   </div>
+  // );
+
+  // const ChartVulnerabilities = (
+  //   <div id="chart-vulnerabilities">
+  //     <RadarVulnerabilities items={radarItems} />
+  //   </div>
+  // );
+
+  // const ChartRiskBreakdown = (
+  //   <div id="chart-risk-breakdown">
+  //     <RiskBreakdownBar items={riskBuckets.itemsForBreakdown} />
+  //   </div>
+  // );
+
+  /** Sidebar links */
+  const sidebarLinks = [
+    { id: "card-document", label: "📄 Document" },
+    { id: "card-project", label: "🏗️ Project" },
+    { id: "card-gpt-suggestion", label: "🤖 Model Classification" },
+    { id: "card-user-classification", label: "🧑‍⚖️ User Classification" },
+    { id: "card-exec", label: "📝 Executive" },
+    { id: "card-risk-summary", label: "🧮 Risk Summary" },
+    { id: "chart-gauge", label: "🎯 Confidence Gauge" },
+    { id: "chart-risk-mix", label: "📊 Risk Mix" },
+    { id: "chart-vulnerabilities", label: "🕸️ Vulnerabilities" },
+    { id: "chart-risk-breakdown", label: "📉 Risk Breakdown" },
+    { id: "card-parties", label: "👥 Parties" },
+    { id: "card-scope", label: "🧱 Scope" },
+    { id: "card-price", label: "💵 Price" },
+    { id: "card-schedule", label: "📆 Schedule" },
+    { id: "card-perfsec", label: "🛡️ Perf. Security" },
+    { id: "card-warranties", label: "🧰 Warranties" },
+    { id: "card-lds", label: "⏱️ LDs" },
+    { id: "card-perf-guarantees", label: "📈 Perf. Guarantees" },
+    { id: "card-change-mgmt", label: "🔁 Change Mgmt" },
+    { id: "card-risk-alloc", label: "⚖️ Risk Allocation" },
+    { id: "card-hse", label: "🦺 HSE & Quality" },
+    { id: "card-indemnities", label: "🧾 Indemnities & IP" },
+    { id: "card-termination", label: "🧯 Termination" },
+    { id: "card-disputes", label: "⚖️ Disputes" },
+  ];
+
+  return (
+    <div className="app">
+      {/* LEFT SIDEBAR */}
+      <aside className="sidebar">
+        <div className="brand" style={{ marginBottom: 10 }}>
+          <span className="dot" />
+          <span>SAI-CRS</span>
+        </div>
+
+        <div className="side-card" style={{ marginBottom: 12 }}>
+          <div className="small">Contract</div>
+          <div style={{ fontWeight: 800, marginTop: 4, lineHeight: 1.3 }}>Latest Analysis</div>
+          <div className="small" style={{ marginTop: 8 }}>ID: {id}</div>
+          <div className="small">Status:&nbsp;<strong>{status?.processing_status?.replace?.(/_/g, " ") || "unknown"}</strong>{statusPct != null && <span className="muted"> &nbsp;({statusPct}%)</span>}</div>
+          <div className="small muted">Updated: {fmtDate(latest?.updatedAt || status?.updatedAt)}</div>
+        </div>
+
+        <nav className="nav">
+          {sidebarLinks.map((l) => (
+            <a key={l.id} href={`#${l.id}`}>{l.label}</a>
+          ))}
+        </nav>
+
+        <div style={{ marginTop: 16, display: "grid", gap: 8 }}>
+          <Link to="/dashboard" className="btn ghost-alt">← Back to dashboard</Link>
+        </div>
+      </aside>
+
+      {/* RIGHT CONTENT */}
+      <div className="content">
+        <div className="whitebg full-bleed">
+          <main className="container section">
+            <div className="toolbar" style={{ justifyContent: "space-between", display: "flex", alignItems: "center", gap: 12 }}>
+              <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+                <h2 style={{ margin: 0 }}>📑 Contract Analysis</h2>
+              </div>
+              <div className="muted small">Contract ID: {id}</div>
+            </div>
+
+            {err && <div className="card" style={{ color: "var(--danger)", marginTop: 12 }}>Failed to load: {err}</div>}
+            {loading && <div className="card" style={{ marginTop: 12 }}>Loading latest analysis…</div>}
+            {!ui && !loading && (
+              <div className="card" style={{ marginTop: 12 }}>
+                {status?.processing_status === "analysis_failed" ? "Analysis failed. Please re-run from the dashboard." : "No completed analysis yet. This page will auto-refresh when the analysis finishes."}
+              </div>
+            )}
+
+            {ui && (
+              <>
+                <section className="grid grid-2" style={{ marginTop: 12 }}>
+                  {CardSummaryDocument}
+                  {CardAudit}
+
+                  {CardGptSuggestion}
+                  {CardUserClassification}
+
+                  {/* {CardWorkflow} */}
+                  {CardOverview}
+
+                  {CardScope}
+                  {CardPricePayments}
+
+                  {CardSchedule}
+                  {CardPerfSecurity}
+
+                  {CardWarranties}
+                  {CardLDs}
+
+                  {CardPerfGuarantees}
+                  {CardChangeMgmt}
+
+                  {CardRiskAlloc}
+                  {CardHseQuality}
+
+                  {CardIndemnitiesIP}
+                  {CardTermination}
+
+                  {CardDisputes}
+                  {/* {CardFile} */}
+
+                  {CardSummaryParties}
+                </section>
+
+                <section className="grid grid-2" style={{ marginTop: 12 }}>
+                  {CardExecutive}
+                  {CardRiskSummary}
+                </section>
+
+                {/* Charts */}
+                {/* <section className="grid grid-2" style={{ marginTop: 12 }}>
+                  {ChartGaugeConfidence}
+                  {ChartRiskMix}
+                </section>
+                <section className="grid grid-2" style={{ marginTop: 12 }}>
+                  {ChartVulnerabilities}
+                  {ChartRiskBreakdown}
+                </section> */}
+
+                {/* Optional trend (kept separate) */}
+                {/* <section className="grid grid-1" style={{ marginTop: 12 }}>
+                  {ChartWorkflowTrend}
+                </section> */}
+
+                <section className="grid grid-1" style={{ marginTop: 12 }}>
+                  {CardSummaryRisks}
+                </section>
+              </>
+            )}
+          </main>
+        </div>
+      </div>
+    </div>
+  );
+}

@@ -1,0 +1,302 @@
+import { useEffect, useState } from "react"
+import { ENV } from "../env";
+
+export default function CreateContractCard({ onClose }: { onClose: () => void }) {
+  const [contractId, setContractId] = useState("")
+  const [name, setName] = useState("")
+  const [sector, setSector] = useState("general")
+  const [analysisMode, setAnalysisMode] = useState("standard")
+
+  // const [file, setFile] = useState<File | null>(null)
+  const [uploadProgress, setUploadProgress] = useState(0)
+  const [uploadStatus, setUploadStatus] = useState<"idle" | "getting_token" | "uploading" | "done" | "error">("idle")
+  const [msg, setMsg] = useState<string | null>(null)
+  const [s3Key, setS3Key] = useState<string | null>(null)
+
+  useEffect(() => {
+    setMsg(null);
+    setUploadStatus("idle");
+    setUploadProgress(0);
+    setS3Key(null);
+  }, [contractId, name]);
+
+  const ALLOWED = [
+    "application/pdf",
+    "application/msword",
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+  ] as const
+  const EXT_MAP: Record<string, string> = {
+    pdf: "application/pdf",
+    doc: "application/msword",
+    docx: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+  }
+
+  function inferExtAndMime(f: File) {
+    const ext = (f.name.split(".").pop() || "").toLowerCase()
+    let mime = f.type
+    if (!ALLOWED.includes(mime as any)) {
+      if (EXT_MAP[ext]) mime = EXT_MAP[ext]
+    }
+    return { ext, mime }
+  }
+
+  function getToken(): string | undefined {
+  // prefer sessionStorage, fallback to localStorage
+  const raw =
+    (typeof sessionStorage !== "undefined" && sessionStorage.getItem("token")) ??
+    (typeof localStorage !== "undefined" && localStorage.getItem("token")) ??
+    undefined;
+
+  if (!raw) return undefined;
+
+  // strip any accidental "Bearer " prefix and extra whitespace
+  const cleaned = raw.replace(/^Bearer\s+/i, "").trim();
+  return cleaned.length ? cleaned : undefined;
+}
+
+function authHeaders(): Record<string, string> {
+  const token = getToken();
+  const headers: Record<string, string> = { "Content-Type": "application/json" };
+  if (token) headers.Authorization = `Bearer ${token}`;
+  return headers;
+}
+
+  async function requestToken({ mime, ext, size }: { mime: string; ext: string; size: number }) {
+    setUploadStatus("getting_token")
+    const headers = authHeaders();
+    const res = await fetch( `${ENV.API_BASE}/api/v2/upload/s3-token`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        contract_id: contractId,
+        name,
+        mime,
+        ext,
+        size,
+      }),
+      credentials: "include",
+    })
+    if (!res.ok) {
+      const j = await res.json().catch(() => ({}))
+      throw new Error(j?.error || "Failed to get upload token")
+    }
+    setMsg(null);
+    return res.json() as Promise<{ url: string; bucket: string; key: string; expiresIn: number }>
+  }
+
+  function uploadToS3(url: string, f: File, mime: string): Promise<void> {
+    setUploadStatus("uploading")
+    setUploadProgress(0)
+    setMsg(null);
+    return new Promise((resolve, reject) => {
+      const xhr = new XMLHttpRequest()
+      xhr.open("PUT", url)
+      xhr.setRequestHeader("Content-Type", mime)
+      xhr.upload.onprogress = e => {
+        if (e.lengthComputable) {
+          const pct = Math.round((e.loaded / e.total) * 100)
+          setUploadProgress(pct)
+        }
+      }
+      xhr.onload = () => {
+        if (xhr.status >= 200 && xhr.status < 300) resolve()
+        else reject(new Error(`S3 upload failed (${xhr.status})`))
+      }
+      xhr.onerror = () => reject(new Error("Network error during S3 upload"))
+      xhr.send(f)
+    })
+  }
+
+  // NEW: call your /upload/complete endpoint once S3 upload is done
+  async function completeUpload(args: {
+    contract_id: string
+    bucket: string
+    key: string
+    filename: string
+    mime: string
+    size: number
+    name: string
+  }) {
+    const headers = authHeaders();
+    const res = await fetch( `${ENV.API_BASE}/api/v2/upload/complete`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify(args),
+      credentials: "include",
+    })
+    if (!res.ok) {
+      const j = await res.json().catch(() => ({}))
+      throw new Error(j?.error || "Failed to finalize upload")
+    }
+    setUploadStatus("done");
+    setMsg("Contract uploaded ✔");
+    return res.json() as Promise<{
+      status: "uploaded"
+      contract_id: string
+      file: { filename: string; mimetype: string; size: number; path: string }
+    }>
+  }
+
+  async function onFileChange(e: React.ChangeEvent<HTMLInputElement>) {
+    setMsg(null)
+    setUploadProgress(0)
+    setUploadStatus("idle")
+    setS3Key(null)
+
+    const f = e.target.files?.[0] || null
+    // setFile(f)
+    if (!f) return
+
+    const { ext, mime } = inferExtAndMime(f)
+    const extOk = ["pdf", "doc", "docx"].includes(ext)
+    const mimeOk = ALLOWED.includes(mime as any)
+
+    if (!extOk || !mimeOk) {
+      setMsg("Please choose a PDF, DOC or DOCX file.")
+      // setFile(null)
+      return
+    }
+    if (!contractId) {
+      setMsg("Enter a Contract ID first, then choose a file.")
+      // setFile(null)
+      return
+    }
+
+    if (!name) {
+      setMsg("Enter a Name, then choose a file.")
+      // setFile(null)
+      return
+    }
+
+    try {
+      const t = await requestToken({ mime, ext, size: f.size })
+      // 1) Direct upload to S3
+      await uploadToS3(t.url, f, mime)
+
+      // 2) Notify backend upload is complete (this sets processing_status="uploaded")
+      const completeRes = await completeUpload({
+        contract_id: contractId,
+        bucket: t.bucket,
+        key: t.key,
+        filename: f.name,
+        mime,
+        size: f.size,
+        name,
+      })
+
+      setS3Key(t.key)
+      setUploadStatus("done")
+      setMsg(`Contract uploaded ✔ — status: ${completeRes.status}`)
+    } catch (err: any) {
+      setUploadStatus("error")
+      setMsg(err?.message || "Upload failed")
+    }
+  }
+
+  function onFinish(e: React.FormEvent) {
+    e.preventDefault()
+    if (uploadStatus !== "done" || !s3Key) {
+      setMsg("Please upload a file first.")
+      return
+    }
+    setMsg("Contract created ✔")
+    setTimeout(onClose, 600)
+  }
+
+  return (
+    <div className="card flat create-card">
+      <div className="title" style={{ justifyContent: "space-between", display: "flex" }}>
+        <strong>Create contract</strong>
+        <button className="btn small ghost-alt" onClick={onClose} title="Close">✕</button>
+      </div>
+
+      <form className="form" onSubmit={onFinish}>
+        <label>
+          <div className="small muted-alt">Contract ID *</div>
+          <input
+            className="field"
+            placeholder="e.g. C-2025-001"
+            value={contractId}
+            onChange={e => setContractId(e.target.value)}
+            required
+          />
+        </label>
+
+        <label>
+          <div className="small muted-alt">Name *</div>
+          <input
+            className="field"
+            placeholder="e.g. LPA — Growth Fund I"
+            value={name}
+            onChange={e => setName(e.target.value)}
+            required
+          />
+        </label>
+
+        <label>
+          <div className="small muted-alt">Sector</div>
+          <select className="field" value={sector} onChange={e => setSector(e.target.value)}>
+            <option value="general">General</option>
+            <option value="financial_services">Financial services</option>
+            <option value="municipal">Municipal</option>
+            <option value="insurance">Insurance</option>
+          </select>
+        </label>
+
+        <label>
+          <div className="small muted-alt">Analysis mode</div>
+          <select className="field" value={analysisMode} onChange={e => setAnalysisMode(e.target.value)}>
+            <option value="fast">fast</option>
+            <option value="standard">standard</option>
+            <option value="comprehensive">comprehensive</option>
+            <option value="gallagher_pilot">gallagher_pilot</option>
+          </select>
+        </label>
+
+        <label>
+          <div className="small muted-alt">File (PDF, DOC, DOCX) *</div>
+          <input
+            className="field"
+            type="file"
+            accept=".pdf,.doc,.docx,application/pdf,application/msword,application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+            onChange={onFileChange}
+            required
+          />
+        </label>
+
+        {uploadStatus !== "idle" && (
+          <div style={{ marginTop: 6 }}>
+            <div className="muted-alt small" style={{ marginBottom: 6 }}>
+              {uploadStatus === "getting_token" && "Requesting upload token…"}
+              {uploadStatus === "uploading" && `Uploading… ${uploadProgress}%`}
+              {uploadStatus === "done" && "Uploaded ✔"}
+              {uploadStatus === "error" && "Upload failed"}
+            </div>
+            {uploadStatus === "uploading" && (
+              <div className="progress-flat">
+                <div className="progress-flat__bar" style={{ width: `${uploadProgress}%` }} />
+              </div>
+            )}
+          </div>
+        )}
+
+        {msg && (
+          <div className="small" style={{ marginTop: 8, color: msg.includes("✔") ? "var(--accent)" : "var(--danger)" }}>
+            {msg}
+          </div>
+        )}
+
+        <div style={{ display: "flex", gap: 8, marginTop: 8 }}>
+          <button className="btn primary" type="submit" disabled={uploadStatus !== "done"}>
+            Create
+          </button>
+          <button type="button" className="btn ghost-alt" onClick={onClose}>Cancel</button>
+        </div>
+
+        <div className="small muted-alt" style={{ marginTop: 8, fontWeight: "bold" }}>
+          Flow: Upload the contract and analyze.
+        </div>
+      </form>
+    </div>
+  )
+}

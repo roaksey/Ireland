@@ -1,0 +1,617 @@
+import { useEffect, useMemo, useRef, useState } from "react";
+import { useParams, Link } from "react-router-dom";
+
+// 🧩 Charts
+import GaugeDoughnut from "../components/charts/GaugeDoughnut";
+import BarHorizontal from "../components/charts/BarHorizontal";
+import RadarVulnerabilities from "../components/charts/RadarVulnerabilities";
+import LineTrend from "../components/charts/LineTrend";
+import RiskBreakdownBar from "../components/charts/RiskBreakdownBar";
+import { ENV } from "../env";
+
+// (Optional) keep these handy for future use:
+// import BarRange from "../components/charts/BarRange";
+// import PortfolioIRRLine from "../components/charts/PortfolioIRRLine";
+// import RecoveryDoughnut from "../components/charts/RecoveryDoughnut";
+
+/** ------------ Types (API) ------------ */
+type ContractStatusResp = {
+  _id?: string;
+  externalId: string;
+  processing_status: string;
+  last_analysis?: string;
+  last_error?: string;
+  updatedAt?: string;
+  createdAt?: string;
+};
+
+type LatestAnalysisResp = {
+  contract_id: string;
+  analysis_id: string;
+  status: "queued" | "completed" | "failed";
+  execution_status: "queued" | "running" | "completed" | "failed";
+  phase?: "detection" | "decision" | "monitoring";
+  progress?: number;
+  updatedAt?: string;
+  result?: {
+    llm_json?: any; // { data: {...}, raw: {...} }
+  };
+};
+
+/** ------------ Helpers ------------ */
+const statusToPct: Record<string, number> = {
+  created: 0,
+  upload_token_issued: 5,
+  upload_initiated: 8,
+  uploaded: 10,
+  ingest_started: 12,
+  text_extracted: 15,
+  queued_for_analysis: 20,
+  analysis_started: 25,
+  detection_running: 40,
+  decision_running: 85,
+  monitoring_enrolled: 95,
+  analysis_completed: 100,
+  analysis_failed: 100,
+};
+
+const TERMINAL = new Set(["analysis_completed", "analysis_failed"]);
+const RUNNING = new Set([
+  "ingest_started",
+  "text_extracted",
+  "queued_for_analysis",
+  "analysis_started",
+  "detection_running",
+  "decision_running",
+  "monitoring_enrolled",
+]);
+
+const fmtDate = (s?: string) => {
+  if (!s) return "—";
+  const d = new Date(s);
+  return isNaN(d.getTime()) ? s : d.toLocaleString();
+};
+
+const bytes = (n?: number) => {
+  if (!Number.isFinite(n)) return "—";
+  if ((n as number) < 1024) return `${n} B`;
+  if ((n as number) < 1024 ** 2) return `${((n as number) / 1024).toFixed(1)} KB`;
+  if ((n as number) < 1024 ** 3) return `${((n as number) / 1024 ** 2).toFixed(1)} MB`;
+  return `${((n as number) / 1024 ** 3).toFixed(1)} GB`;
+};
+
+function safe<T>(v: any, def: T): T {
+  return v == null ? def : v;
+}
+
+/** ------------ Parse & map LLM output ------------ */
+type WorkflowStep = { name: string; status: string };
+type AuditEvent = { event?: string; actor?: string; timestamp_utc?: string; data?: any };
+
+type Ui = {
+  meta: { taxonomyVersion?: string; model?: string };
+  file: { external_id?: string; file_name?: string; mime_type?: string; size_bytes?: number };
+  categorization: {
+    gptCategory?: string;
+    gptSubcat?: string;
+    gptConfidencePct?: number | null;
+    userSelectedCategory?: string;
+    userSelectedSubcategory?: string;
+    userSelectionTs?: string;
+  };
+  workflow: { status?: string; steps: WorkflowStep[]; percent: number };
+  audit: AuditEvent[];
+  rawSummary?: {
+    document_title?: string;
+    document_type?: string;
+    effective_date?: string;
+    governing_law?: string;
+    jurisdiction_venue?: string;
+    currency?: string;
+    parties?: Array<{ name?: string; role?: string }>;
+    project_name?: string;
+    project_location?: string;
+    key_risks?: Array<{ issue?: string; detail?: string; mitigation?: string }>;
+  };
+};
+
+function parseRawOutput(llm_json: any): Ui["rawSummary"] | undefined {
+  const rawText = llm_json?.raw?.output_text;
+  if (!rawText || typeof rawText !== "string") return undefined;
+  try {
+    const j = JSON.parse(rawText);
+    const doc = j?.document_metadata || {};
+    const parties = Array.isArray(j?.parties) ? j.parties : [];
+    const project = j?.project || {};
+    const key_risks = Array.isArray(j?.key_risks) ? j.key_risks : [];
+    return {
+      document_title: doc.document_title,
+      document_type: doc.document_type,
+      effective_date: doc.effective_date,
+      governing_law: doc.governing_law,
+      jurisdiction_venue: doc.jurisdiction_venue,
+      currency: doc.currency,
+      parties: parties.map((p: any) => ({ name: p?.name, role: p?.role })),
+      project_name: project?.name,
+      project_location: project?.location,
+      key_risks: key_risks.map((r: any) => ({
+        issue: r?.issue,
+        detail: r?.detail,
+        mitigation: r?.mitigation,
+      })),
+    };
+  } catch {
+    return undefined;
+  }
+}
+
+function mapToUi(latest: LatestAnalysisResp | null): Ui | null {
+  const data = latest?.result?.llm_json?.data;
+  if (!data || typeof data !== "object") return null;
+
+  const steps = Array.isArray(data?.workflow?.steps) ? data.workflow.steps : [];
+  const completed = steps.filter((s: any) => s?.status === "completed").length;
+  const total = steps.length || 1;
+  const percent = Math.round((completed / total) * 100);
+
+  const confidence = typeof data?.analysis?.gpt_suggestion?.confidence === "number"
+    ? Math.max(0, Math.min(1, data.analysis.gpt_suggestion.confidence))
+    : null;
+
+  return {
+    meta: { taxonomyVersion: data?.taxonomy_version, model: data?.model },
+    file: {
+      external_id: data?.contract?.external_id,
+      file_name: data?.contract?.file_name,
+      mime_type: data?.contract?.mime_type,
+      size_bytes: data?.contract?.size_bytes,
+    },
+    categorization: {
+      gptCategory: data?.analysis?.gpt_suggestion?.category,
+      gptSubcat: data?.analysis?.gpt_suggestion?.subcategory,
+      gptConfidencePct: confidence != null ? Math.round(confidence * 100) : null,
+      userSelectedCategory: data?.analysis?.user_choice?.selected_category,
+      userSelectedSubcategory: data?.analysis?.user_choice?.selected_subcategory,
+      userSelectionTs: data?.analysis?.user_choice?.timestamp_utc,
+    },
+    workflow: {
+      status: data?.workflow?.status,
+      steps: steps.map((s: any) => ({ name: s?.name || "step", status: s?.status || "unknown" })),
+      percent,
+    },
+    audit: Array.isArray(data?.audit) ? data.audit : [],
+    rawSummary: parseRawOutput(latest?.result?.llm_json),
+  };
+}
+
+/** ------------ Chart data builders ------------ */
+const RISK_BUCKETS: Array<{label: string; match: RegExp}> = [
+  { label: "Payment / Retention", match: /(retention|payment|invoice|final payment|interest)/i },
+  { label: "Title / Liens / Encumbrances", match: /(title|lien|encumber|waiver)/i },
+  { label: "Liability / Caps / Consequentials", match: /(liability cap|cap|consequential|damages)/i },
+  { label: "Indemnities / Insurance", match: /(indemn|insurance|proceeds)/i },
+  { label: "Warranty / Vendor Risk", match: /(warrant(y|ies)|vendor)/i },
+  { label: "Schedule / LDs", match: /(schedule|completion|ld|liquidated)/i },
+  { label: "Change Orders / FM / Law", match: /(change order|force majeure|change in law)/i },
+  { label: "Partial Use / Acceptance", match: /(partial use|deemed acceptance)/i },
+  { label: "Owner-Supplied Equipment", match: /(owner-supplied|owner supplied|equipment)/i },
+];
+
+function bucketsFromKeyRisks(key_risks: Ui["rawSummary"]['key_risks'] | undefined) {
+  const counts = new Map<string, number>();
+  RISK_BUCKETS.forEach(b => counts.set(b.label, 0));
+  const total = (key_risks || []).length || 1;
+
+  (key_risks || []).forEach(r => {
+    const hay = `${r?.issue || ""} ${r?.detail || ""}`.trim();
+    let matched = false;
+    for (const b of RISK_BUCKETS) {
+      if (b.match.test(hay)) {
+        counts.set(b.label, (counts.get(b.label) || 0) + 1);
+        matched = true;
+      }
+    }
+    if (!matched) counts.set("Other", (counts.get("Other") || 0) + 1);
+  });
+
+  const labels: string[] = [];
+  const values: number[] = [];
+  const itemsForBreakdown: Array<{label: string; pct: number}> = [];
+
+  for (const [label, n] of counts.entries()) {
+    if (n === 0) continue;
+    const pct = Math.round((n / total) * 100);
+    labels.push(label);
+    values.push(pct);
+    itemsForBreakdown.push({ label, pct });
+  }
+  return { labels, values, itemsForBreakdown };
+}
+
+function radarItemsFromKeyRisks(key_risks: Ui["rawSummary"]['key_risks'] | undefined) {
+  const top = (key_risks || []).slice(0, 6);
+  if (!top.length) return [{ label: "No reported risks", value: 1 }];
+  return top.map(r => ({ label: (r?.issue || "Risk").toString(), value: 8 }));
+}
+
+function trendFromWorkflow(steps: WorkflowStep[]) {
+  const labels = steps.map(s => s.name);
+  const unit = steps.length ? Math.round(100 / steps.length) : 100;
+  const values = steps.map((_, i) => unit * (i + 1));
+  return { labels, values };
+}
+
+/** ------------ Page ------------ */
+export default function ContractPage() {
+  const { id = "unknown" } = useParams();
+  const [status, setStatus] = useState<ContractStatusResp | null>(null);
+  const [latest, setLatest] = useState<LatestAnalysisResp | null>(null);
+  const [ui, setUi] = useState<Ui | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [err, setErr] = useState<string | null>(null);
+
+  const pollRef = useRef<number | null>(null);
+
+  function authHeader() {
+    const token = localStorage.getItem("token") || "";
+    return { Authorization: `Bearer ${token}` };
+  }
+
+  async function fetchStatus() {
+    const r = await fetch(
+      `${ENV.API_BASE}/api/v2/contracts/${encodeURIComponent(id)}/status`,
+      { headers: authHeader(), credentials: "include" }
+    );
+    if (!r.ok) throw new Error(`status ${r.status}`);
+    return (await r.json()) as ContractStatusResp;
+  }
+
+  async function fetchLatest() {
+    const r = await fetch(
+      `${ENV.API_BASE}/api/v2/contracts/${encodeURIComponent(id)}/analysis/latest`,
+      { headers: authHeader(), credentials: "include" }
+    );
+    if (!r.ok) throw new Error(`latest ${r.status}`);
+    return (await r.json()) as LatestAnalysisResp;
+  }
+
+  async function loadOnce() {
+    setLoading(true);
+    setErr(null);
+    try {
+      const [s, l] = await Promise.allSettled([fetchStatus(), fetchLatest()]);
+      if (s.status === "fulfilled") setStatus(s.value);
+      if (l.status === "fulfilled") {
+        setLatest(l.value);
+        setUi(mapToUi(l.value));
+      }
+    } catch (e: any) {
+      setErr(e?.message || String(e));
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  useEffect(() => {
+    loadOnce();
+    return () => {
+      if (pollRef.current) window.clearInterval(pollRef.current);
+      pollRef.current = null;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [id]);
+
+  useEffect(() => {
+    const s = status?.processing_status;
+    const running = s && RUNNING.has(s);
+    const notTerminal = s && !TERMINAL.has(s);
+
+    if (running || notTerminal) {
+      if (pollRef.current) return;
+      pollRef.current = window.setInterval(loadOnce, 1500) as unknown as number;
+    } else {
+      if (pollRef.current) {
+        window.clearInterval(pollRef.current);
+        pollRef.current = null;
+      }
+    }
+  }, [status?.processing_status]); // eslint-disable-line
+
+  const statusPct = useMemo(
+    () => (typeof statusToPct[status?.processing_status || ""] === "number"
+      ? statusToPct[status?.processing_status || ""]
+      : undefined),
+    [status?.processing_status]
+  );
+
+  // ----- Chart data derived from UI -----
+  const keyRisks = ui?.rawSummary?.key_risks;
+  const riskBuckets = useMemo(() => bucketsFromKeyRisks(keyRisks), [keyRisks]);
+  const radarItems = useMemo(() => radarItemsFromKeyRisks(keyRisks), [keyRisks]);
+  const trend = useMemo(() => trendFromWorkflow(ui?.workflow?.steps || []), [ui?.workflow?.steps]);
+
+  /** ===========================================================
+   *  CARDS & CHARTS AS VARIABLES — WITH ANCHOR IDS
+   *  =========================================================== */
+
+  // ---- Cards (info blocks) ----
+  const CardOverview = (
+    <div id="card-overview" className="card">
+      <div className="title">📡 Overview</div>
+      <ul className="small muted">
+        <li><strong>Processing status:</strong> {status?.processing_status?.replace?.(/_/g, " ") || "—"} {statusPct != null && <span className="muted">({statusPct}%)</span>}</li>
+        <li><strong>Execution status:</strong> {latest?.execution_status || "—"}</li>
+        <li><strong>Phase:</strong> {latest?.phase || "—"}</li>
+        <li><strong>Updated:</strong> {fmtDate(latest?.updatedAt || status?.updatedAt)}</li>
+        <li><strong>Taxonomy version:</strong> {ui?.meta.taxonomyVersion || "—"}</li>
+        <li><strong>Model:</strong> {ui?.meta.model || "—"}</li>
+      </ul>
+    </div>
+  );
+
+  const CardFile = (
+    <div id="card-file" className="card">
+      <div className="title">📎 File</div>
+      <ul className="small muted">
+        <li><strong>External ID:</strong> {ui?.file.external_id || "—"}</li>
+        <li><strong>File name:</strong> {ui?.file.file_name || "—"}</li>
+        <li><strong>MIME:</strong> {ui?.file.mime_type || "—"}</li>
+        <li><strong>Size:</strong> {bytes(ui?.file.size_bytes)}</li>
+      </ul>
+    </div>
+  );
+
+  const CardGptSuggestion = (
+    <div id="card-gpt-suggestion" className="card">
+      <div className="title">🤖 GPT Suggestion</div>
+      <ul className="small muted">
+        <li><strong>Category:</strong> {ui?.categorization.gptCategory || "—"}</li>
+        <li><strong>Subcategory:</strong> {ui?.categorization.gptSubcat || "—"}</li>
+        <li><strong>Confidence:</strong> {ui?.categorization.gptConfidencePct != null ? `${ui?.categorization.gptConfidencePct}%` : "—"}</li>
+      </ul>
+    </div>
+  );
+
+  const CardUserChoice = (
+    <div id="card-user-choice" className="card">
+      <div className="title">🧑‍⚖️ User Choice</div>
+      <ul className="small muted">
+        <li><strong>Selected category:</strong> {ui?.categorization.userSelectedCategory || "—"}</li>
+        <li><strong>Selected subcategory:</strong> {ui?.categorization.userSelectedSubcategory || "—"}</li>
+        <li><strong>Timestamp (UTC):</strong> {ui?.categorization.userSelectionTs || "—"}</li>
+      </ul>
+    </div>
+  );
+
+  const CardWorkflow = (
+    <div id="card-workflow" className="card">
+      <div className="title">
+        🛠️ Workflow — {ui?.workflow.status || "—"} <span className="muted small">({ui?.workflow.percent ?? 0}% complete)</span>
+      </div>
+      <div className="small" style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
+        {(ui?.workflow.steps || []).map((s, i) => (
+          <span
+            key={s.name + i}
+            className="badge"
+            style={{
+              padding: "4px 8px",
+              borderRadius: 999,
+              background: s.status === "completed" ? "var(--success-ghost)" :
+                          s.status === "running" ? "var(--warning-ghost)" : "var(--muted-ghost)",
+              color: "var(--text)",
+              border: "1px solid var(--border)"
+            }}
+          >
+            {s.name} • {s.status}
+          </span>
+        ))}
+        {!ui?.workflow.steps?.length && <span className="muted">No steps reported.</span>}
+      </div>
+    </div>
+  );
+
+  const CardSummaryDocument = (
+    <div id="card-document" className="card">
+      <div className="title">📄 Document</div>
+      <ul className="small muted">
+        <li><strong>Title:</strong> {ui?.rawSummary?.document_title || "—"}</li>
+        <li><strong>Type:</strong> {ui?.rawSummary?.document_type || "—"}</li>
+        <li><strong>Effective date:</strong> {ui?.rawSummary?.effective_date || "—"}</li>
+        <li><strong>Governing law:</strong> {ui?.rawSummary?.governing_law || "—"}</li>
+        <li><strong>Venue:</strong> {ui?.rawSummary?.jurisdiction_venue || "—"}</li>
+        <li><strong>Currency:</strong> {ui?.rawSummary?.currency || "—"}</li>
+      </ul>
+    </div>
+  );
+
+  const CardSummaryParties = (
+    <div id="card-parties" className="card">
+      <div className="title">👥 Parties</div>
+      <ul className="small muted">
+        {safe(ui?.rawSummary?.parties, []).length
+          ? ui?.rawSummary?.parties!.map((p, i) => (
+              <li key={i}>
+                <strong>{p.name || "—"}</strong> — {p.role || "—"}
+              </li>
+            ))
+          : <li>—</li>}
+      </ul>
+    </div>
+  );
+
+  const CardSummaryRisks = (
+    <div id="card-key-risks" className="card">
+      <div className="title">⚠️ Key Risks</div>
+      <ul className="small muted">
+        {safe(ui?.rawSummary?.key_risks, []).length
+          ? ui?.rawSummary?.key_risks!.map((r, i) => (
+              <li key={i} style={{ marginBottom: 6 }}>
+                <strong>{r.issue || "Risk"}</strong>
+                <div className="muted">Detail: {r.detail || "—"}</div>
+                <div className="muted">Mitigation: {r.mitigation || "—"}</div>
+              </li>
+            ))
+          : <li>—</li>}
+      </ul>
+    </div>
+  );
+
+  const CardSummaryProject = (
+    <div id="card-project" className="card">
+      <div className="title">🏗️ Project</div>
+      <ul className="small muted">
+        <li><strong>Name:</strong> {ui?.rawSummary?.project_name || "—"}</li>
+        <li><strong>Location:</strong> {ui?.rawSummary?.project_location || "—"}</li>
+      </ul>
+    </div>
+  );
+
+  // ---- Charts (each wrapped by an anchor container) ----
+  const ChartGaugeConfidence = (
+    <div id="chart-gauge">
+      <GaugeDoughnut
+        valuePct={ui?.categorization.gptConfidencePct || 0}
+        label="Model classification confidence"
+      />
+    </div>
+  );
+
+  const ChartWorkflowTrend = (
+    <div id="chart-trend">
+      <LineTrend
+        labels={trend.labels}
+        values={trend.values}
+        subtitle="Cumulative progression across workflow steps"
+      />
+    </div>
+  );
+
+  const ChartRiskMix = (
+    <div id="chart-risk-mix">
+      <BarHorizontal
+        labels={riskBuckets.labels}
+        values={riskBuckets.values}
+        title="Risk topic mix (% of reported key risks)"
+      />
+    </div>
+  );
+
+  const ChartVulnerabilities = (
+    <div id="chart-vulnerabilities">
+      <RadarVulnerabilities items={radarItems} />
+    </div>
+  );
+
+  const ChartRiskBreakdown = (
+    <div id="chart-risk-breakdown">
+      <RiskBreakdownBar items={riskBuckets.itemsForBreakdown} />
+    </div>
+  );
+
+  /** ================== END OF VARIABLES ================== */
+
+  // ----- Sidebar links (point to the anchors above) -----
+  const sidebarLinks = [
+    { id: "card-document", label: "📄 Document" },
+    { id: "card-project", label: "🏗️ Project" },
+    // { id: "card-file", label: "📎 File" },
+    // { id: "card-overview", label: "📡 Overview" },
+    { id: "card-gpt-suggestion", label: "🤖 GPT Suggestion" },
+    // { id: "card-user-choice", label: "🧑‍⚖️ User Choice" },
+    // { id: "card-workflow", label: "🛠️ Workflow" },
+    { id: "chart-gauge", label: "🎯 Confidence Gauge" },
+    // { id: "chart-trend", label: "📈 Workflow Trend" },
+    { id: "chart-risk-mix", label: "📊 Risk Mix" },
+    { id: "chart-vulnerabilities", label: "🕸️ Vulnerabilities" },
+    { id: "chart-risk-breakdown", label: "📉 Risk Breakdown" },
+    { id: "card-parties", label: "👥 Parties" },
+    { id: "card-key-risks", label: "⚠️ Key Risks" },
+  ];
+
+  return (
+    <div className="app">
+      {/* LEFT SIDEBAR */}
+      <aside className="sidebar">
+        <div className="brand" style={{ marginBottom: 10 }}>
+          <span className="dot" />
+          <span>SAI-CRS</span>
+        </div>
+
+        <div className="side-card" style={{ marginBottom: 12 }}>
+          <div className="small">Contract</div>
+          <div style={{ fontWeight: 800, marginTop: 4, lineHeight: 1.3 }}>
+            Latest Analysis
+          </div>
+          <div className="small" style={{ marginTop: 8 }}>ID: {id}</div>
+          <div className="small">
+            Status:&nbsp;
+            <strong>{status?.processing_status?.replace?.(/_/g, " ") || "unknown"}</strong>
+            {statusPct != null && <span className="muted"> &nbsp;({statusPct}%)</span>}
+          </div>
+          <div className="small muted">Updated: {fmtDate(latest?.updatedAt || status?.updatedAt)}</div>
+        </div>
+
+        <nav className="nav">
+          {sidebarLinks.map((l) => (
+            <a key={l.id} href={`#${l.id}`}>{l.label}</a>
+          ))}
+        </nav>
+
+        <div style={{ marginTop: 16, display: "grid", gap: 8 }}>
+          <Link to="/dashboard" className="btn ghost-alt">← Back to dashboard</Link>
+        </div>
+      </aside>
+
+      {/* RIGHT CONTENT */}
+      <div className="content">
+        <div className="whitebg full-bleed">
+          <main className="container section">
+            <div className="toolbar" style={{ justifyContent: "space-between", display: "flex", alignItems: "center", gap: 12 }}>
+              <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+                <h2 style={{ margin: 0 }}>📑 Contract Analysis</h2>
+              </div>
+              <div className="muted small">Contract ID: {id}</div>
+            </div>
+
+            {err && <div className="card" style={{ color: "var(--danger)", marginTop: 12 }}>Failed to load: {err}</div>}
+            {loading && <div className="card" style={{ marginTop: 12 }}>Loading latest analysis…</div>}
+            {!ui && !loading && (
+              <div className="card" style={{ marginTop: 12 }}>
+                {status?.processing_status === "analysis_failed"
+                  ? "Analysis failed. Please re-run from the dashboard."
+                  : "No completed analysis yet. This page will auto-refresh when the analysis finishes."}
+              </div>
+            )}
+
+            {/* Example layout — reorder however you want */}
+            {ui && (
+                <>
+                <section className="grid grid-2" style={{ marginTop: 12 }}>
+                    {CardSummaryDocument}
+                    {CardSummaryProject}
+                    {/* {CardFile} */}
+                    {/* {CardOverview} */}
+
+                    {CardGptSuggestion}
+                    {/* {CardUserChoice} */}
+                    {/* {CardWorkflow} */}
+
+                    {ChartGaugeConfidence}
+                    {/* {ChartWorkflowTrend} */}
+                    {ChartRiskMix}
+                    {ChartVulnerabilities}
+                    {ChartRiskBreakdown}
+
+                    {CardSummaryParties}
+                </section>
+                <section className="grid grid-1" style={{ marginTop: 12 }}>
+                    {CardSummaryRisks}
+                </section>
+                </>
+            )}
+          </main>
+        </div>
+      </div>
+    </div>
+  );
+}
